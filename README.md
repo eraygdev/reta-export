@@ -13,7 +13,7 @@
 
 ## Features
 
-- **Profile DSL (`.retaexport`) & Legacy `.exportignore`** — Supports `[profile]` / `##NEW` sections, `INCLUDE`/`DETAILED`/`HIDDEN` directives, `**` globs, `!` negation, `extends` inheritance, reserved command enforcement (`c`, `code`, `*-c`), and line-numbered diagnostics.
+- **Profile DSL (`.retaexport` v3) & Legacy `.exportignore`** — Supports `##NEW <name>` (`export_<name>.md`), `##NEWTREE <name>` (`tree_<name>.md` with inline excluded extension summaries), `##INCLUDE`/`##DETAILED`/`##HIDDEN` blocks with combinable `ALL CODE DOCS TESTS` flags (`HIDDEN > DETAILED > INCLUDE`), `##TREE <name>` embedding, `**` globs, `!` negation, reserved command enforcement, and line-numbered diagnostics.
 - **Built-in Presets & Subcommands** — Zero-config `default`, `code`, `docs`, `test`/`tests`, and `repomap` presets via `--profile`, `--stdout`, or `export-<profile>[-c]` invocations.
 - **Zero-CGO Multi-Language Repo Map** — Extracts imports (classified as internal vs external) and symbols for Go, TS/JS, Python, Rust, and Shell, supporting `--format repomap` and `--format tiered`.
 - **Host Integration Contract** — Exposes `Execute`, `RunInvocationWithDeps`, `CLIError`, `StarterTemplates`, `HygieneIgnorePatterns`, `Scaffold`, `Migrate`, `Complete`, `Diagnose`, `ExportsDir`, and `LatestExportPath`.
@@ -70,6 +70,7 @@ reta-export/
 ├── fsmeta.go               # Language detection, file classification, and path helpers
 ├── hooks.go                # Host hooks (Scaffold, Migrate, Complete, Diagnose)
 ├── repomap.go              # Zero-CGO AST/syntax extractor and Repo Map renderer
+├── tree.go                 # ##NEWTREE / ##TREE scanner and inline extension summarizer
 └── *_test.go               # Table-driven unit tests
 ```
 

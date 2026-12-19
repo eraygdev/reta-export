@@ -23,7 +23,7 @@ const (
 	DiagnosticSkipped = "skipped"
 
 	// CurrentConfigSchemaVersion is the latest .retaexport template/migration version.
-	CurrentConfigSchemaVersion = 2
+	CurrentConfigSchemaVersion = 3
 
 	schemaVersionHeaderPrefix = "# reta-export-schema: v"
 
@@ -40,6 +40,11 @@ const (
 	CompletionDirectiveNoMatches CompletionDirective = "no_matches"
 	// CompletionDirectiveFallbackFiles indicates the shell should fall back to file completion.
 	CompletionDirectiveFallbackFiles CompletionDirective = "fallback_files"
+	// CompletionDirectiveFallbackDirs indicates the shell should fall back to directory completion.
+	CompletionDirectiveFallbackDirs CompletionDirective = "fallback_dirs"
+
+	managedBlockStartMarker = "# ===RETA*==="
+	managedBlockEndMarker   = "# ==========="
 
 	defaultExportIgnoreTemplate = `# .exportignore — rules for ` + "`make export`" + ` (` + "`reta export`" + `).
 #
@@ -69,33 +74,33 @@ Thumbs.db
 # assets/
 `
 
-	defaultRetaExportTemplate = `# .retaexport — profile-based export configuration for ` + "`reta export`" + `.
-# reta-export-schema: v2
-#
-# Built-in presets (available even without sections below):
-#   default, code, docs, test, tests, repomap
-#
-# Directives inside [profile]:
-#   extends = base       inherit rules from another profile
-#   format = full        full | repomap | tiered
-#   INCLUDE <pattern>    force-include files or directories (supports ! and **)
-#   DETAILED <pattern>   omit content, keep filename and byte size
-#   HIDDEN <pattern>     completely omit from export
+	defaultRetaExportTemplate = `# ===RETA*===
+# DO NOT EDIT THIS BLOCK — managed by reta (update with: reta init --update).
+# reta-export-schema: v3
+# Run:    make export[-code|-docs|-test|-<name>][-c]  (-c copies output to clipboard)
+# Blocks: ##NEW <name> (-> export_<name>.md) | ##NEWTREE <name> (-> tree_<name>.md)
+# Rules:  ##INCLUDE [FLAGS] | ##DETAILED [FLAGS] | ##HIDDEN [FLAGS] | ##TREE <name>
+# Flags:  ALL CODE DOCS TESTS (combinable, default: ALL; priority: HIDDEN > DETAILED > INCLUDE)
+# Paths:  files/dirs/globs below rules; ##INCLUDE & ##NEWTREE force-include listed paths
+# Tree:   excluded exts summarize inline (e.g. 3 .png, 4 .svg, +6 · 1450 bytes)
+# ===========
 
-[default]
-HIDDEN .env
-HIDDEN .env.local
-HIDDEN .DS_Store
-HIDDEN Thumbs.db
-# DETAILED data/
-# DETAILED logs/
-# INCLUDE *.godot
+##HIDDEN
+.env
+.env.local
+.DS_Store
+Thumbs.db
+# exports/
 
-[docs]
-extends = docs
+##DETAILED
+# data/
+# logs/
 
-[test]
-extends = test
+# ##INCLUDE
+# *.godot
+
+# ##NEWTREE assets
+# assets/
 `
 )
 
@@ -224,9 +229,6 @@ func LatestExportPath(root, exportDir string) string {
 		root = "."
 	}
 	defaultOut := resolveOutputFromDir(resolveAbs(root), exportDir, os.UserHomeDir)
-	if info, err := os.Stat(defaultOut); err == nil && info.Mode().IsRegular() {
-		return defaultOut
-	}
 	dir := filepath.Dir(defaultOut)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -247,9 +249,10 @@ func LatestExportPath(root, exportDir string) string {
 			continue
 		}
 		mod := info.ModTime().UnixNano()
-		if bestPath == "" || mod > bestMod {
+		candidate := filepath.Join(dir, entry.Name())
+		if bestPath == "" || mod > bestMod || (mod == bestMod && equalPath(candidate, defaultOut)) {
 			bestMod = mod
-			bestPath = filepath.Join(dir, entry.Name())
+			bestPath = candidate
 		}
 	}
 	if bestPath != "" {
@@ -311,36 +314,120 @@ func detectRetaExportVersion(raw string) int {
 	return 1
 }
 
-func upgradeRetaExportToVersion(raw string, targetVer int) (string, bool) {
+func extractRetaExportManagedBlock() string {
+	lines := strings.Split(normalizeText(defaultRetaExportTemplate), "\n")
+	startIdx, endIdx := -1, -1
+	for i, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == managedBlockStartMarker && startIdx == -1 {
+			startIdx = i
+		} else if trimmed == managedBlockEndMarker && startIdx != -1 {
+			endIdx = i
+			break
+		}
+	}
+	if startIdx != -1 && endIdx != -1 {
+		return strings.Join(lines[startIdx:endIdx+1], "\n") + "\n"
+	}
+	return ""
+}
+
+func findRetaExportMarkers(lines []string) (startIdx, endIdx int, err error) {
+	startIdx, endIdx = -1, -1
+	for i, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == managedBlockStartMarker && startIdx == -1 {
+			startIdx = i
+		} else if trimmed == managedBlockEndMarker && startIdx != -1 && endIdx == -1 {
+			endIdx = i
+		}
+	}
+	if startIdx == -1 && endIdx == -1 {
+		for _, raw := range lines {
+			if strings.TrimSpace(raw) == managedBlockEndMarker {
+				return -1, -1, fmt.Errorf("found '%s' without matching '%s' in %s", managedBlockEndMarker, managedBlockStartMarker, RetaExportFileName)
+			}
+		}
+		return -1, -1, nil
+	}
+	if startIdx != -1 && endIdx == -1 {
+		return -1, -1, fmt.Errorf("found '%s' without matching '%s' in %s", managedBlockStartMarker, managedBlockEndMarker, RetaExportFileName)
+	}
+	return startIdx, endIdx, nil
+}
+
+func stripLegacySchemaPreamble(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	skippedLeadingBlank := true
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if strings.HasPrefix(trimmed, schemaVersionHeaderPrefix) {
+			continue
+		}
+		if skippedLeadingBlank && trimmed == "" {
+			continue
+		}
+		skippedLeadingBlank = false
+		out = append(out, ln)
+	}
+	return out
+}
+
+func ensureEnvSecretsHiddenInUpgrade(updated string) string {
+	if strings.Contains(updated, "[default]") {
+		if !strings.Contains(updated, "HIDDEN .env\n") && !strings.HasSuffix(strings.TrimSpace(updated), "HIDDEN .env") {
+			updated = strings.Replace(updated, "[default]\n", "[default]\nHIDDEN .env\n", 1)
+		}
+		if !strings.Contains(updated, "HIDDEN .env.local") {
+			updated = strings.Replace(updated, "[default]\n", "[default]\nHIDDEN .env.local\n", 1)
+		}
+		return updated
+	}
+	if strings.Contains(updated, hiddenRuleDirective) {
+		if !strings.Contains(updated, "\n.env\n") && !strings.HasSuffix(strings.TrimSpace(updated), "\n.env") {
+			updated = strings.Replace(updated, hiddenRuleDirective+"\n", hiddenRuleDirective+"\n.env\n", 1)
+		}
+		if !strings.Contains(updated, "\n.env.local") {
+			updated = strings.Replace(updated, hiddenRuleDirective+"\n", hiddenRuleDirective+"\n.env.local\n", 1)
+		}
+		return updated
+	}
+	return strings.TrimRight(updated, "\n") + "\n\n##HIDDEN\n.env\n.env.local\n"
+}
+
+func upgradeRetaExportToVersion(raw string, targetVer int) (string, bool, error) {
 	normalized := normalizeText(raw)
 	curVer := detectRetaExportVersion(normalized)
-	if curVer >= targetVer {
-		return normalized, false
+	managedBlock := strings.TrimRight(extractRetaExportManagedBlock(), "\n")
+	newBlockLines := strings.Split(managedBlock, "\n")
+
+	lines := strings.Split(strings.TrimSuffix(normalized, "\n"), "\n")
+	startIdx, endIdx, err := findRetaExportMarkers(lines)
+	if err != nil {
+		return "", false, err
 	}
 
-	updated := normalized
-	if curVer < 2 && targetVer >= 2 {
-		headerLine := fmt.Sprintf("%s%d", schemaVersionHeaderPrefix, 2)
-		if !strings.Contains(updated, schemaVersionHeaderPrefix) {
-			trimmed := strings.TrimLeft(updated, "\n")
-			if trimmed == "" {
-				updated = headerLine + "\n"
-			} else {
-				updated = headerLine + "\n\n" + trimmed
-			}
+	var combined []string
+	if startIdx != -1 {
+		combined = make([]string, 0, len(lines)-(endIdx-startIdx+1)+len(newBlockLines))
+		combined = append(combined, lines[:startIdx]...)
+		combined = append(combined, newBlockLines...)
+		combined = append(combined, lines[endIdx+1:]...)
+	} else {
+		body := stripLegacySchemaPreamble(lines)
+		combined = make([]string, 0, len(newBlockLines)+1+len(body))
+		combined = append(combined, newBlockLines...)
+		if len(body) > 0 && strings.TrimSpace(body[0]) != "" {
+			combined = append(combined, "")
 		}
-		if !strings.Contains(updated, "[default]") {
-			updated = strings.TrimRight(updated, "\n") + "\n\n[default]\nHIDDEN .env\nHIDDEN .env.local\n"
-		} else {
-			if !strings.Contains(updated, "HIDDEN .env\n") && !strings.HasSuffix(strings.TrimSpace(updated), "HIDDEN .env") {
-				updated = strings.Replace(updated, "[default]\n", "[default]\nHIDDEN .env\n", 1)
-			}
-			if !strings.Contains(updated, "HIDDEN .env.local") {
-				updated = strings.Replace(updated, "[default]\n", "[default]\nHIDDEN .env.local\n", 1)
-			}
-		}
+		combined = append(combined, body...)
 	}
-	return updated, updated != normalized
+
+	updated := strings.TrimRight(strings.Join(combined, "\n"), "\n \t") + "\n"
+	if curVer < 2 && targetVer >= 2 {
+		updated = ensureEnvSecretsHiddenInUpgrade(updated)
+	}
+	return updated, updated != normalized, nil
 }
 
 // Scaffold plans starter templates and versioned updates without writing to disk.
@@ -396,7 +483,10 @@ func Scaffold(opts ScaffoldOptions) (ScaffoldPlan, error) {
 			})
 		}
 	} else if opts.Update {
-		upgraded, changed := upgradeRetaExportToVersion(string(dslRaw), targetVer)
+		upgraded, changed, upgErr := upgradeRetaExportToVersion(string(dslRaw), targetVer)
+		if upgErr != nil {
+			return ScaffoldPlan{}, upgErr
+		}
 		if changed {
 			content := []byte(upgraded)
 			plan.Files = append(plan.Files, VirtualFileSpec{
@@ -409,7 +499,7 @@ func Scaffold(opts ScaffoldOptions) (ScaffoldPlan, error) {
 				RelPath: RetaExportFileName,
 				Kind:    patchUpdate,
 				Version: targetVer,
-				Summary: fmt.Sprintf("upgrade .retaexport to schema v%d", targetVer),
+				Summary: fmt.Sprintf("update %s managed block and schema v%d", RetaExportFileName, targetVer),
 				Content: content,
 			})
 		} else {
@@ -552,19 +642,24 @@ func filterCompletionCandidates(candidates []string, prefix string) CompletionRe
 	}
 }
 
+func isDirPathFlag(flag string) bool {
+	switch flag {
+	case "-r", "--root", "-d", "--dir":
+		return true
+	}
+	return false
+}
+
 func isFilePathFlag(flag string) bool {
 	switch flag {
-	case "-r", "--root", "-d", "--dir", "-o", "--output", "--include":
+	case "-o", "--output", "--include":
 		return true
 	}
 	return false
 }
 
 func extractCompletionContext(args []string, cursorIdx int) (prevArg, prefix string) {
-	if len(args) == 0 {
-		return "", ""
-	}
-	if cursorIdx < 0 {
+	if len(args) == 0 || cursorIdx < 0 {
 		return "", ""
 	}
 	if cursorIdx < len(args) {
@@ -602,6 +697,9 @@ func Complete(ctx context.Context, args []string, cursorIdx int, opts ...Complet
 	}
 
 	prevArg, prefix := extractCompletionContext(args, cursorIdx)
+	if isDirPathFlag(prevArg) {
+		return CompletionResult{Directive: CompletionDirectiveFallbackDirs}
+	}
 	if isFilePathFlag(prevArg) {
 		return CompletionResult{Directive: CompletionDirectiveFallbackFiles}
 	}

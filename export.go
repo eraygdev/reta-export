@@ -228,12 +228,18 @@ type segmentInput struct {
 	isAfterCamel bool
 }
 
+type embeddedTree struct {
+	name string
+	text string
+}
+
 type exportRenderInput struct {
 	root       string
 	totalFiles int
 	valid      []validFile
 	skipped    []sizedPath
 	summaries  []sizedPath
+	trees      []embeddedTree
 }
 
 func defaultConfirmYes(w io.Writer, prompt string) bool {
@@ -286,7 +292,7 @@ func printHelp(w io.Writer) {
 	fmt.Fprintln(w, "      --stdout          Write rendered export payload only to stdout")
 	fmt.Fprintln(w, "      --max-size SIZE   Max file size to include (default: 2M)")
 	fmt.Fprintln(w, "      --include GLOB    Glob pattern to filter files (repeatable)")
-	fmt.Fprintln(w, "  -p, --profile NAME    Profile or preset (default, code, docs, test, repomap)")
+	fmt.Fprintln(w, "  -p, --profile NAME    Profile, ##NEW/##NEWTREE block, or preset (default, code, docs, test, repomap)")
 	fmt.Fprintln(w, "      --format FMT      Output format: full, repomap, or tiered (default: full)")
 	fmt.Fprintln(w, "      --code            Exclude test files/dirs and documentation")
 	fmt.Fprintln(w, "      --warn-mb NUM     Warn if total exported MB exceeds NUM (default: 0.8)")
@@ -759,11 +765,25 @@ func (c scanConfig) isHiddenMatch(relPosix string, isDir bool, legacy []compiled
 	return matchesCompiledIgnore(relPosix, isDir, legacy)
 }
 
+func (c scanConfig) isHiddenDirDecision(relPosix string, legacy []compiledIgnorePattern) (bool, bool) {
+	if c.hasDSL {
+		return matchesDSLDirDecision(relPosix, c.profile.Hidden)
+	}
+	return matchesCompiledIgnore(relPosix, true, legacy), false
+}
+
 func (c scanConfig) isDetailedMatch(relPosix string, isDir bool, legacy []compiledIgnorePattern) bool {
 	if c.hasDSL {
 		return matchesDSLPatterns(relPosix, isDir, c.profile.Detailed)
 	}
 	return matchesCompiledIgnore(relPosix, isDir, legacy)
+}
+
+func (c scanConfig) isDetailedDirDecision(relPosix string, legacy []compiledIgnorePattern) (bool, bool) {
+	if c.hasDSL {
+		return matchesDSLDirDecision(relPosix, c.profile.Detailed)
+	}
+	return matchesCompiledIgnore(relPosix, true, legacy), false
 }
 
 func (c scanConfig) isForceIncludeDir(relPosix string, legacy []compiledIgnorePattern) bool {
@@ -778,6 +798,76 @@ func (c scanConfig) isForceIncludeFile(relPosix string, legacy []compiledIgnoreP
 		return matchesDSLForceIncludeFile(relPosix, c.profile.Include)
 	}
 	return matchesForceIncludeFile(relPosix, legacy)
+}
+
+func (c scanConfig) hasIncludeRules() bool {
+	if c.hasDSL {
+		return len(c.profile.Include) > 0
+	}
+	return len(c.exportignore.Include) > 0
+}
+
+func (c scanConfig) hasForceIncludeDescendant(dirAbs string, hiddenRules, detailedRules, forceIncludeRules []compiledIgnorePattern, includeRules []*regexp.Regexp) bool {
+	if !c.hasIncludeRules() {
+		return false
+	}
+	skipBase := filepath.Base(c.skipAbs)
+	stack := []string{dirAbs}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			name := entry.Name()
+			full := filepath.Join(cur, name)
+			rel, relErr := filepath.Rel(c.root, full)
+			if relErr != nil {
+				continue
+			}
+			relPosix := filepath.ToSlash(rel)
+			if entry.IsDir() {
+				if name == ".git" {
+					continue
+				}
+				if c.codeOnly && isCodeExcluded(relPosix, true) {
+					continue
+				}
+				if hid, checkKids := c.isHiddenDirDecision(relPosix, hiddenRules); hid && !checkKids {
+					continue
+				}
+				if det, checkKids := c.isDetailedDirDecision(relPosix, detailedRules); det && !checkKids {
+					continue
+				}
+				if !c.isForceIncludeDir(relPosix, forceIncludeRules) && name != ".github" {
+					if isIgnoredVCSOrBuildDir(name) || hiddenDirs[name] || strings.HasPrefix(name, ".") {
+						continue
+					}
+				}
+				stack = append(stack, full)
+				continue
+			}
+			if !entry.Type().IsRegular() || (equalFoldOS(name, skipBase) && equalFoldOS(resolveAbs(full), c.skipAbs)) {
+				continue
+			}
+			isMandatoryAgentDoc := name == "AGENTS.md" || name == "CLAUDE.md"
+			if !isMandatoryAgentDoc && c.codeOnly && isCodeExcluded(relPosix, false) {
+				continue
+			}
+			if c.isHiddenMatch(relPosix, false, hiddenRules) || c.isDetailedMatch(relPosix, false, detailedRules) {
+				continue
+			}
+			if isForceIncludedFileAllowed(name) && c.isForceIncludeFile(relPosix, forceIncludeRules) && matchesCompiledInclude(relPosix, includeRules) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
@@ -818,22 +908,22 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 				if cfg.codeOnly && isCodeExcluded(relPosix, true) {
 					continue
 				}
-				if cfg.isHiddenMatch(relPosix, true, hiddenRules) {
+				if hid, checkKids := cfg.isHiddenDirDecision(relPosix, hiddenRules); hid && !checkKids {
 					continue
 				}
-				if !cfg.isForceIncludeDir(relPosix, forceIncludeRules) {
-					if cfg.isDetailedMatch(relPosix, true, detailedRules) {
-						summaries = append(summaries, sizedPath{Path: full, Size: dirTotalSize(full)})
-						continue
-					}
-					if name != ".github" {
-						if summaryDirs[name] {
+				// Priority: HIDDEN > DETAILED > INCLUDE.
+				if det, checkKids := cfg.isDetailedDirDecision(relPosix, detailedRules); det && !checkKids {
+					summaries = append(summaries, sizedPath{Path: full, Size: dirTotalSize(full)})
+					continue
+				}
+				if !cfg.isForceIncludeDir(relPosix, forceIncludeRules) && name != ".github" {
+					if summaryDirs[name] {
+						if !cfg.hasForceIncludeDescendant(full, hiddenRules, detailedRules, forceIncludeRules, includeRules) {
 							summaries = append(summaries, sizedPath{Path: full, Size: dirTotalSize(full)})
 							continue
 						}
-						if isIgnoredVCSOrBuildDir(name) || hiddenDirs[name] || strings.HasPrefix(name, ".") {
-							continue
-						}
+					} else if isIgnoredVCSOrBuildDir(name) || hiddenDirs[name] || strings.HasPrefix(name, ".") {
+						continue
 					}
 				}
 				stack = append(stack, full)
@@ -844,23 +934,22 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 				continue
 			}
 			isMandatoryAgentDoc := name == "AGENTS.md" || name == "CLAUDE.md"
-			if !isMandatoryAgentDoc {
-				if cfg.codeOnly && isCodeExcluded(relPosix, false) {
-					continue
+			if !isMandatoryAgentDoc && cfg.codeOnly && isCodeExcluded(relPosix, false) {
+				continue
+			}
+			if cfg.isHiddenMatch(relPosix, false, hiddenRules) {
+				continue
+			}
+			// Priority: HIDDEN > DETAILED > INCLUDE.
+			if cfg.isDetailedMatch(relPosix, false, detailedRules) {
+				if info, err := entry.Info(); err == nil {
+					skipped = append(skipped, sizedPath{Path: full, Size: info.Size()})
 				}
-				if cfg.isHiddenMatch(relPosix, false, hiddenRules) {
-					continue
-				}
+				continue
 			}
 			if isForceIncludedFileAllowed(name) && cfg.isForceIncludeFile(relPosix, forceIncludeRules) {
 				if matchesCompiledInclude(relPosix, includeRules) {
 					files = append(files, full)
-				}
-				continue
-			}
-			if cfg.isDetailedMatch(relPosix, false, detailedRules) {
-				if info, err := entry.Info(); err == nil {
-					skipped = append(skipped, sizedPath{Path: full, Size: info.Size()})
 				}
 				continue
 			}
@@ -894,19 +983,37 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 	return files, skipped, summaries
 }
 
-func resolveOutputFromDir(root, exportDir string, homeFn func() (string, error)) string {
+func defaultFilenameForProfile(prof ResolvedProfile) string {
+	switch prof.Kind {
+	case blockKindTree:
+		return fmt.Sprintf("tree_%s.md", prof.Name)
+	case blockKindNew:
+		return fmt.Sprintf("export_%s.md", prof.Name)
+	default:
+		return "project_export.md"
+	}
+}
+
+func resolveOutputFromDirWithFile(root, exportDir, filename string, homeFn func() (string, error)) string {
 	val := strings.TrimSpace(exportDir)
 	if val == "" {
 		val = "exports"
 	}
+	if filename == "" {
+		filename = "project_export.md"
+	}
 	if val == "." {
-		return resolveAbs(filepath.Join(root, "project_export.md"))
+		return resolveAbs(filepath.Join(root, filename))
 	}
 	val = expandTilde(val, homeFn)
 	if filepath.IsAbs(val) {
-		return resolveAbs(filepath.Join(val, "project_export.md"))
+		return resolveAbs(filepath.Join(val, filename))
 	}
-	return resolveAbs(filepath.Join(root, val, "project_export.md"))
+	return resolveAbs(filepath.Join(root, val, filename))
+}
+
+func resolveOutputFromDir(root, exportDir string, homeFn func() (string, error)) string {
+	return resolveOutputFromDirWithFile(root, exportDir, "project_export.md", homeFn)
 }
 
 func isDangerousPath(p string, homeFn func() (string, error)) bool {
@@ -1416,6 +1523,18 @@ func collectValidFiles(out io.Writer, root string, files []string, maxSize int64
 	return valid, oversized
 }
 
+func writeEmbeddedTrees(out *bytes.Buffer, trees []embeddedTree) {
+	for _, t := range trees {
+		fmt.Fprintf(out, "## Tree: `%s`\n\n", t.name)
+		out.WriteString("```text\n")
+		out.WriteString(t.text)
+		if !strings.HasSuffix(t.text, "\n") {
+			out.WriteByte('\n')
+		}
+		out.WriteString("```\n\n---\n\n")
+	}
+}
+
 func renderExportMarkdown(in exportRenderInput) ([]byte, int64) {
 	estimatedCap := 512 + (len(in.valid)+len(in.skipped)+len(in.summaries))*160
 	for _, vf := range in.valid {
@@ -1426,7 +1545,11 @@ func renderExportMarkdown(in exportRenderInput) ([]byte, int64) {
 	fmt.Fprintf(&out, "# Project Export — %s\n\n", filepath.Base(in.root))
 	fmt.Fprintf(&out, "**Root:** `%s`\n\n", in.root)
 	fmt.Fprintf(&out, "**Files:** %d\n\n", in.totalFiles)
-	out.WriteString("---\n\n## Contents\n\n")
+	out.WriteString("---\n\n")
+	if len(in.trees) > 0 {
+		writeEmbeddedTrees(&out, in.trees)
+	}
+	out.WriteString("## Contents\n\n")
 
 	for _, vf := range in.valid {
 		fmt.Fprintf(&out, "- `%s`\n", relativeSlashPath(in.root, vf.Path))
@@ -1489,7 +1612,7 @@ func resolveInvocationCommand(cmdName string) invocationConfig {
 	cmd := strings.ToLower(strings.TrimSpace(cmdName))
 	cmd = strings.TrimSuffix(cmd, ".exe")
 	switch cmd {
-	case "", "export", "reta", "reta-export":
+	case "", "export", "export-context", "reta", "reta-export":
 		return invocationConfig{}
 	case "export-clean":
 		return invocationConfig{shouldClean: true}
@@ -1525,7 +1648,7 @@ func normalizeExecutionRequest(req ExecuteRequest) (string, []string) {
 	cmd := strings.ToLower(strings.TrimSpace(req.Subcommand))
 	cmd = strings.TrimSuffix(cmd, ".exe")
 	args := req.Args
-	isWrapperCmd := cmd == "" || cmd == "export" || cmd == "reta" || cmd == "reta-export"
+	isWrapperCmd := cmd == "" || cmd == "export" || cmd == "export-context" || cmd == "reta" || cmd == "reta-export"
 	if isWrapperCmd && len(args) > 0 && isSubcommandArg(args[0]) {
 		return args[0], args[1:]
 	}
@@ -1558,6 +1681,49 @@ func RunInvocationWithDeps(cmdName string, args []string, deps Deps) error {
 func RunWithDeps(args []string, deps Deps) error {
 	_, err := Execute(ExecuteRequest{Args: args}, deps)
 	return err
+}
+
+func resolveEmbeddedTrees(dslCfg *RetaExportConfig, refs []TreeRef, activeMode, root, skipAbs string) ([]embeddedTree, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	out := make([]embeddedTree, 0, len(refs))
+	for _, ref := range refs {
+		treeProf, issues := ResolveProfileForMode(dslCfg, ref.Name, activeMode)
+		if errs := filterDSLErrors(issues); len(errs) > 0 {
+			return nil, exitErrKind(ExitFailure, ErrKindConfig, "tree [%s] error: %s", ref.Name, formatDSLIssues(errs))
+		}
+		res := renderTreeData(root, treeProf, skipAbs)
+		out = append(out, embeddedTree{name: ref.Name, text: res.treeText})
+	}
+	return out, nil
+}
+
+func writeExportPayload(output string, writeToFile, toStdout, shouldCopy bool, rendered []byte, deps Deps) (string, error) {
+	writtenPath := ""
+	if writeToFile {
+		if err := os.MkdirAll(filepath.Dir(output), defaultDirPerm); err != nil {
+			return "", wrapErrKind(ExitFailure, ErrKindIO, err, "creating output dir")
+		}
+		if err := os.WriteFile(output, rendered, defaultFilePerm); err != nil {
+			return "", wrapErrKind(ExitFailure, ErrKindIO, err, "writing %s", output)
+		}
+		writtenPath = output
+	}
+	if toStdout {
+		if _, writeErr := deps.Stdout.Write(rendered); writeErr != nil {
+			return "", wrapErrKind(ExitFailure, ErrKindIO, writeErr, "writing export payload to stdout")
+		}
+	}
+	if shouldCopy {
+		if deps.CopyFile == nil {
+			return "", exitErrKind(ExitFailure, ErrKindClipboard, "clipboard copy callback is not configured")
+		}
+		if copyErr := deps.CopyFile(writtenPath); copyErr != nil {
+			return "", wrapErrKind(ExitFailure, ErrKindClipboard, copyErr, "copying export to clipboard")
+		}
+	}
+	return writtenPath, nil
 }
 
 func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResult, error) {
@@ -1616,10 +1782,6 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 	}
 
 	root := resolveAbs(rootArg)
-	output := resolveOutputFromDir(root, dirArg, deps.HomeDir)
-	if outputArg != "" {
-		output = resolveAbs(outputArg)
-	}
 	maxSize, err := parseSize(maxSizeStr)
 	if err != nil {
 		return ExecuteResult{}, exitErrKind(ExitUsage, ErrKindUsage, "invalid --max-size '%s': %v", maxSizeStr, err)
@@ -1655,7 +1817,11 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 	}
 
 	if shouldCleanExports {
-		return ExecuteResult{}, cleanExportsDir(root, filepath.Dir(output), deps)
+		baseOutput := resolveOutputFromDir(root, dirArg, deps.HomeDir)
+		if outputArg != "" {
+			baseOutput = resolveAbs(outputArg)
+		}
+		return ExecuteResult{}, cleanExportsDir(root, filepath.Dir(baseOutput), deps)
 	}
 
 	dslCfg, parseIssues, hasDSL, err := loadRetaExport(root)
@@ -1668,15 +1834,6 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 		}
 	}
 
-	if shouldClean {
-		if info, statErr := os.Stat(output); statErr == nil && info.Mode().IsRegular() {
-			if rmErr := os.Remove(output); rmErr != nil {
-				return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindIO, rmErr, "removing %s", output)
-			}
-			fmt.Fprintf(deps.Stderr, "Removed old export: %s\n", output)
-		}
-	}
-
 	targetProfile := strings.ToLower(strings.TrimSpace(profileArg))
 	if targetProfile == "" {
 		if isCodeOnly {
@@ -1685,6 +1842,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 			targetProfile = presetDefault
 		}
 	}
+	activeMode := activeModeForPreset("", targetProfile, isCodeOnly)
 
 	var resolved ResolvedProfile
 	var exportignore ExportIgnoreRules
@@ -1697,18 +1855,18 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 			lookupProfile = presetDefault
 		}
 		var resolveIssues []DSLIssue
-		resolved, resolveIssues = ResolveProfile(dslCfg, lookupProfile)
+		resolved, resolveIssues = ResolveProfileForMode(dslCfg, lookupProfile, activeMode)
 		if errs := filterDSLErrors(resolveIssues); len(errs) > 0 {
 			return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindConfig, "profile [%s] error: %s", lookupProfile, formatDSLIssues(errs))
 		}
 		activePresetMode = resolved.PresetMode
-		if activePresetMode == presetCode {
+		if activePresetMode == presetCode || activeMode == flagCode {
 			activeCodeOnly = true
 		}
 	} else {
 		if targetProfile != presetDefault {
 			var resolveIssues []DSLIssue
-			resolved, resolveIssues = ResolveProfile(nil, targetProfile)
+			resolved, resolveIssues = ResolveProfileForMode(nil, targetProfile, activeMode)
 			if errs := filterDSLErrors(resolveIssues); len(errs) > 0 {
 				return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindConfig, "profile [%s] error: %s", targetProfile, formatDSLIssues(errs))
 			}
@@ -1723,6 +1881,20 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 		}
 	}
 
+	output := resolveOutputFromDirWithFile(root, dirArg, defaultFilenameForProfile(resolved), deps.HomeDir)
+	if outputArg != "" {
+		output = resolveAbs(outputArg)
+	}
+
+	if shouldClean {
+		if info, statErr := os.Stat(output); statErr == nil && info.Mode().IsRegular() {
+			if rmErr := os.Remove(output); rmErr != nil {
+				return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindIO, rmErr, "removing %s", output)
+			}
+			fmt.Fprintf(deps.Stderr, "Removed old export: %s\n", output)
+		}
+	}
+
 	activeFormat := strings.ToLower(strings.TrimSpace(formatArg))
 	if activeFormat == "" {
 		if resolved.Format != "" {
@@ -1732,8 +1904,9 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 		}
 	}
 
+	writeToFile := !toStdout || outputArg != "" || shouldCopy
 	fmt.Fprintf(deps.Stderr, "Scanning: %s\n", root)
-	if !toStdout || outputArg != "" || shouldCopy {
+	if writeToFile {
 		fmt.Fprintf(deps.Stderr, "Output:   %s\n", output)
 	}
 	fmt.Fprintf(deps.Stderr, "Max size: %s\n", humanSize(float64(maxSize)))
@@ -1748,6 +1921,38 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 	}
 	fmt.Fprintln(deps.Stderr)
 
+	if resolved.Kind == blockKindTree {
+		rendered, entryCount, totalBytes := renderTreeDocument(root, resolved.Name, resolved, output)
+		if entryCount == 0 {
+			return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindEmpty, "No matching files.")
+		}
+		writtenPath, writeErr := writeExportPayload(output, writeToFile, toStdout, shouldCopy, rendered, deps)
+		if writeErr != nil {
+			return ExecuteResult{}, writeErr
+		}
+		est := estimateTokens(unsafe.String(unsafe.SliceData(rendered), len(rendered)))
+		fmt.Fprintln(deps.Stderr, "Done.")
+		fmt.Fprintf(deps.Stderr, "Tree:   %d entries, Total referenced: %s\n", entryCount, humanSize(float64(totalBytes)))
+		fmt.Fprintf(deps.Stderr, "Tokens: ~%s ChatGPT (o200k) | ~%s Gemini | ~%s Claude 4.7+ (est.)\n",
+			formatCommas(est.ChatGPT), formatCommas(est.Gemini), formatCommas(est.Claude))
+		if writtenPath != "" {
+			fmt.Fprintf(deps.Stderr, "Output: %s\n", writtenPath)
+		}
+		return ExecuteResult{
+			OutputPath: writtenPath,
+			Payload:    rendered,
+			TotalBytes: totalBytes,
+			Included:   entryCount,
+			Tokens:     est,
+			Copied:     shouldCopy,
+		}, nil
+	}
+
+	embeddedTrees, treeErr := resolveEmbeddedTrees(dslCfg, resolved.Trees, activeMode, root, output)
+	if treeErr != nil {
+		return ExecuteResult{}, treeErr
+	}
+
 	files, skipped, summaries := scanProject(scanConfig{
 		root:         root,
 		include:      includeArgs,
@@ -1758,7 +1963,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 		codeOnly:     activeCodeOnly,
 		presetMode:   activePresetMode,
 	})
-	if len(files) == 0 {
+	if len(files) == 0 && len(embeddedTrees) == 0 {
 		return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindEmpty, "No matching files.")
 	}
 
@@ -1777,6 +1982,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 		valid:      valid,
 		skipped:    skipped,
 		summaries:  summaries,
+		trees:      embeddedTrees,
 	}
 	var rendered []byte
 	var totalBytes int64
@@ -1789,30 +1995,9 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 		rendered, totalBytes = renderExportMarkdown(renderIn)
 	}
 
-	writtenPath := ""
-	if !toStdout || outputArg != "" || shouldCopy {
-		if err := os.MkdirAll(filepath.Dir(output), defaultDirPerm); err != nil {
-			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindIO, err, "creating output dir")
-		}
-		if err := os.WriteFile(output, rendered, defaultFilePerm); err != nil {
-			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindIO, err, "writing %s", output)
-		}
-		writtenPath = output
-	}
-
-	if toStdout {
-		if _, writeErr := deps.Stdout.Write(rendered); writeErr != nil {
-			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindIO, writeErr, "writing export payload to stdout")
-		}
-	}
-
-	if shouldCopy {
-		if deps.CopyFile == nil {
-			return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindClipboard, "clipboard copy callback is not configured")
-		}
-		if copyErr := deps.CopyFile(writtenPath); copyErr != nil {
-			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindClipboard, copyErr, "copying export to clipboard")
-		}
+	writtenPath, writeErr := writeExportPayload(output, writeToFile, toStdout, shouldCopy, rendered, deps)
+	if writeErr != nil {
+		return ExecuteResult{}, writeErr
 	}
 
 	sizeMB := float64(totalBytes) / bytesPerMB

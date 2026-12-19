@@ -13,8 +13,13 @@ const (
 	// RetaExportFileName is the profile DSL filename.
 	RetaExportFileName = ".retaexport"
 
-	newProfileDirective = "##NEW"
-	clipboardSuffix     = "-c"
+	newProfileDirective  = "##NEW"
+	newTreeDirective     = "##NEWTREE"
+	includeRuleDirective = "##INCLUDE"
+	detailedRuleDirective = "##DETAILED"
+	hiddenRuleDirective  = "##HIDDEN"
+	treeRefDirective     = "##TREE"
+	clipboardSuffix      = "-c"
 
 	formatFull    = "full"
 	formatRepoMap = "repomap"
@@ -27,6 +32,22 @@ const (
 	presetTests   = "tests"
 	presetRepoMap = "repomap"
 
+	flagAll   = "ALL"
+	flagCode  = "CODE"
+	flagDocs  = "DOCS"
+	flagTests = "TESTS"
+
+	blockKindDefault = "default"
+	blockKindNew     = "new"
+	blockKindTree    = "tree"
+	blockKindLegacy  = "legacy"
+
+	ruleSectionNone     = ""
+	ruleSectionInclude  = "include"
+	ruleSectionDetailed = "detailed"
+	ruleSectionHidden   = "hidden"
+	ruleSectionTreeRoot = "tree_root"
+
 	severityError = "error"
 	severityWarn  = "warn"
 )
@@ -37,11 +58,30 @@ var reservedProfileNames = map[string]bool{
 	"clean":         true,
 	"clean-exports": true,
 	"map":           true,
+	"repomap":       true,
+}
+
+var reservedNewBlockNames = map[string]bool{
+	"c":             true,
+	"code":          true,
+	"docs":          true,
+	"doc":           true,
+	"test":          true,
+	"tests":         true,
+	"clean":         true,
+	"clean-exports": true,
+	"map":           true,
+	"repomap":       true,
+	"default":       true,
 }
 
 // IsReservedProfileName reports whether name is reserved by built-in commands.
 func IsReservedProfileName(name string) bool {
 	return reservedProfileNames[strings.ToLower(strings.TrimSpace(name))]
+}
+
+func isReservedNewBlockName(name string) bool {
+	return reservedNewBlockNames[strings.ToLower(strings.TrimSpace(name))]
 }
 
 // DSLIssue describes a line-numbered .retaexport validation issue.
@@ -63,18 +103,28 @@ type DSLRule struct {
 	Raw     string
 	Pattern string
 	Negated bool
+	Flags   []string
 	Line    int
 }
 
-// RetaExportProfile stores parsed rules for a single [profile] block.
+// TreeRef links a ##TREE <name> embed directive inside a block.
+type TreeRef struct {
+	Name string
+	Line int
+}
+
+// RetaExportProfile stores parsed rules for a single block.
 type RetaExportProfile struct {
 	Name        string
+	Kind        string
 	DefinedLine int
 	Extends     []string
 	ExtendsLine int
 	Format      string
 	FormatLine  int
 	Description string
+	Trees       []TreeRef
+	TreeTargets []DSLRule
 	Include     []DSLRule
 	Detailed    []DSLRule
 	Hidden      []DSLRule
@@ -95,11 +145,14 @@ type compiledDSLRule struct {
 	re       *regexp.Regexp
 }
 
-// ResolvedProfile contains compiled rules after inheritance expansion.
+// ResolvedProfile contains compiled rules after flag/inheritance expansion.
 type ResolvedProfile struct {
 	Name            string
+	Kind            string
 	Format          string
 	PresetMode      string
+	Trees           []TreeRef
+	TreeTargets     []compiledDSLRule
 	Include         []compiledDSLRule
 	Detailed        []compiledDSLRule
 	Hidden          []compiledDSLRule
@@ -122,15 +175,15 @@ func builtinPresetProfile(name string) (*RetaExportProfile, bool) {
 	low := strings.ToLower(strings.TrimSpace(name))
 	switch low {
 	case presetDefault:
-		return &RetaExportProfile{Name: presetDefault, Format: formatFull}, true
+		return &RetaExportProfile{Name: presetDefault, Kind: blockKindDefault, Format: formatFull}, true
 	case presetCode:
-		return &RetaExportProfile{Name: presetCode, Format: formatFull}, true
+		return &RetaExportProfile{Name: presetCode, Kind: blockKindDefault, Format: formatFull}, true
 	case presetDocs:
-		return &RetaExportProfile{Name: presetDocs, Format: formatFull}, true
+		return &RetaExportProfile{Name: presetDocs, Kind: blockKindDefault, Format: formatFull}, true
 	case presetTest, presetTests:
-		return &RetaExportProfile{Name: low, Format: formatFull}, true
+		return &RetaExportProfile{Name: low, Kind: blockKindDefault, Format: formatFull}, true
 	case presetRepoMap:
-		return &RetaExportProfile{Name: presetRepoMap, Format: formatRepoMap}, true
+		return &RetaExportProfile{Name: presetRepoMap, Kind: blockKindDefault, Format: formatRepoMap}, true
 	}
 	return nil, false
 }
@@ -240,12 +293,26 @@ func compileDSLRules(rules []DSLRule) ([]compiledDSLRule, []DSLIssue) {
 	for _, r := range rules {
 		if strings.HasSuffix(r.Pattern, "/") {
 			base := strings.TrimRight(r.Pattern, "/")
+			var re *regexp.Regexp
+			if strings.ContainsAny(base, "*?[") {
+				var err error
+				re, err = compileDSLGlob(base)
+				if err != nil {
+					issues = append(issues, DSLIssue{
+						Line:     r.Line,
+						Severity: severityError,
+						Message:  err.Error(),
+					})
+					continue
+				}
+			}
 			compiled = append(compiled, compiledDSLRule{
 				dirOnly:  true,
 				base:     base,
 				hasSlash: strings.Contains(base, "/"),
 				negated:  r.Negated,
 				pattern:  r.Pattern,
+				re:       re,
 			})
 			continue
 		}
@@ -268,15 +335,52 @@ func compileDSLRules(rules []DSLRule) ([]compiledDSLRule, []DSLIssue) {
 	return compiled, issues
 }
 
-func dslRuleMatches(relClean, baseName string, isDir bool, rule compiledDSLRule) bool {
-	if rule.dirOnly {
-		if !isDir {
+func matchDirPath(dirPath string, rule compiledDSLRule) bool {
+	if rule.re != nil {
+		if rule.hasSlash {
+			if rule.re.MatchString(dirPath) {
+				return true
+			}
+			for idx := strings.IndexByte(dirPath, '/'); idx >= 0; {
+				if rule.re.MatchString(dirPath[:idx]) {
+					return true
+				}
+				next := strings.IndexByte(dirPath[idx+1:], '/')
+				if next < 0 {
+					break
+				}
+				idx += 1 + next
+			}
 			return false
 		}
-		if rule.hasSlash {
-			return relClean == rule.base || strings.HasPrefix(relClean, rule.base+"/")
+		for _, seg := range strings.Split(dirPath, "/") {
+			if rule.re.MatchString(seg) {
+				return true
+			}
 		}
-		return relClean == rule.base || strings.HasPrefix(relClean, rule.base+"/") || baseName == rule.base
+		return false
+	}
+	if rule.hasSlash {
+		return dirPath == rule.base || strings.HasPrefix(dirPath, rule.base+"/")
+	}
+	for _, seg := range strings.Split(dirPath, "/") {
+		if seg == rule.base {
+			return true
+		}
+	}
+	return false
+}
+
+func dslRuleMatches(relClean, baseName string, isDir bool, rule compiledDSLRule) bool {
+	if rule.dirOnly {
+		if isDir {
+			return matchDirPath(relClean, rule)
+		}
+		slashIdx := strings.LastIndexByte(relClean, '/')
+		if slashIdx < 0 {
+			return false
+		}
+		return matchDirPath(relClean[:slashIdx], rule)
 	}
 	if rule.re == nil {
 		return false
@@ -285,6 +389,47 @@ func dslRuleMatches(relClean, baseName string, isDir bool, rule compiledDSLRule)
 		return true
 	}
 	return !rule.hasSlash && rule.re.MatchString(baseName)
+}
+
+func negatedRuleCanMatchChild(clean string, rule compiledDSLRule) bool {
+	if !rule.negated {
+		return false
+	}
+	trimmed := strings.TrimLeft(rule.pattern, "/")
+	if len(trimmed) > len(clean) && trimmed[len(clean)] == '/' && strings.HasPrefix(trimmed, clean) {
+		return true
+	}
+	if !rule.hasSlash || strings.HasPrefix(trimmed, "**/") {
+		return true
+	}
+	if starIdx := strings.IndexAny(trimmed, "*?["); starIdx >= 0 && starIdx <= len(clean) {
+		return true
+	}
+	return false
+}
+
+func matchesDSLDirDecision(relPosix string, rules []compiledDSLRule) (matched, checkChildren bool) {
+	if len(rules) == 0 {
+		return false, false
+	}
+	relClean := strings.TrimRight(relPosix, "/")
+	baseName := filepath.Base(filepath.FromSlash(relClean))
+	lastMatchIdx := -1
+	for idx, rule := range rules {
+		if dslRuleMatches(relClean, baseName, true, rule) {
+			matched = !rule.negated
+			lastMatchIdx = idx
+		}
+	}
+	if !matched {
+		return false, false
+	}
+	for idx := lastMatchIdx + 1; idx < len(rules); idx++ {
+		if negatedRuleCanMatchChild(relClean, rules[idx]) {
+			return true, true
+		}
+	}
+	return true, false
 }
 
 func matchesDSLPatterns(relPosix string, isDir bool, rules []compiledDSLRule) bool {
@@ -300,18 +445,6 @@ func matchesDSLPatterns(relPosix string, isDir bool, rules []compiledDSLRule) bo
 		}
 	}
 	return matched
-}
-
-func fileDirMatchesDSLRule(dirPart string, rule compiledDSLRule) bool {
-	if rule.hasSlash {
-		return dirPart == rule.base || (len(dirPart) > len(rule.base) && dirPart[len(rule.base)] == '/' && strings.HasPrefix(dirPart, rule.base))
-	}
-	for _, seg := range strings.Split(dirPart, "/") {
-		if seg == rule.base {
-			return true
-		}
-	}
-	return false
 }
 
 func matchesDSLForceIncludeFile(relPosix string, rules []compiledDSLRule) bool {
@@ -334,7 +467,7 @@ func matchesDSLForceIncludeFile(relPosix string, rules []compiledDSLRule) bool {
 			}
 			continue
 		}
-		if dirPart != "" && fileDirMatchesDSLRule(dirPart, rule) {
+		if dirPart != "" && matchDirPath(dirPart, rule) {
 			matched = !rule.negated
 		}
 	}
@@ -358,6 +491,19 @@ func hasDSLIncludeSubpath(relPosix string, rules []compiledDSLRule) bool {
 	return false
 }
 
+func stripInlinePathComment(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "#") {
+		return ""
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] == '#' && (trimmed[i-1] == ' ' || trimmed[i-1] == '\t') {
+			return strings.TrimSpace(trimmed[:i])
+		}
+	}
+	return trimmed
+}
+
 func parseDirectiveAssignment(line string) (key, val string, ok bool) {
 	eqIdx := strings.IndexByte(line, '=')
 	if eqIdx < 0 {
@@ -370,8 +516,8 @@ func parseDirectiveAssignment(line string) (key, val string, ok bool) {
 	return strings.ToLower(before), strings.TrimSpace(line[eqIdx+1:]), true
 }
 
-func parseDSLRuleToken(rawArg string, lineNum int) (DSLRule, *DSLIssue) {
-	trimmed := strings.TrimSpace(rawArg)
+func parseDSLRuleToken(rawArg string, flags []string, lineNum int) (DSLRule, *DSLIssue) {
+	trimmed := stripInlinePathComment(rawArg)
 	if trimmed == "" {
 		return DSLRule{}, &DSLIssue{
 			Line:     lineNum,
@@ -402,42 +548,99 @@ func parseDSLRuleToken(rawArg string, lineNum int) (DSLRule, *DSLIssue) {
 		Raw:     rawArg,
 		Pattern: trimmed,
 		Negated: negated,
+		Flags:   flags,
 		Line:    lineNum,
 	}, nil
 }
 
-func isNewProfileDirective(line string) bool {
-	if len(line) < len(newProfileDirective) {
-		return false
+func matchHashDirective(line, kw string) (rest string, ok bool) {
+	if len(line) < len(kw) || !strings.EqualFold(line[:len(kw)], kw) {
+		return "", false
 	}
-	if !strings.EqualFold(line[:len(newProfileDirective)], newProfileDirective) {
-		return false
+	if len(line) == len(kw) {
+		return "", true
 	}
-	if len(line) == len(newProfileDirective) {
-		return true
+	next := line[len(kw)]
+	if next != ' ' && next != '\t' {
+		return "", false
 	}
-	next := line[len(newProfileDirective)]
-	return next == ' ' || next == '\t'
+	return strings.TrimSpace(line[len(kw):]), true
 }
 
-func parseProfileHeader(line string) (rawName string, isHeader bool, errMsg string) {
+func parseRuleFlags(raw string, lineNum int) ([]string, *DSLIssue) {
+	cleaned := stripInlinePathComment(raw)
+	if cleaned == "" {
+		return []string{flagAll}, nil
+	}
+	tokens := strings.Fields(strings.ReplaceAll(cleaned, ",", " "))
+	seen := make(map[string]bool, len(tokens))
+	out := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		up := strings.ToUpper(strings.TrimSpace(tok))
+		switch up {
+		case "DOC":
+			up = flagDocs
+		case "TEST":
+			up = flagTests
+		}
+		switch up {
+		case flagAll, flagCode, flagDocs, flagTests:
+			if !seen[up] {
+				seen[up] = true
+				out = append(out, up)
+			}
+		default:
+			return nil, &DSLIssue{
+				Line:     lineNum,
+				Severity: severityError,
+				Message:  fmt.Sprintf("unknown rule flag %q (expected ALL, CODE, DOCS, TESTS)", tok),
+			}
+		}
+	}
+	if len(out) == 0 {
+		return []string{flagAll}, nil
+	}
+	return out, nil
+}
+
+func parseBlockHeader(line string) (rawName, kind string, isHeader bool, errMsg string) {
 	if strings.HasPrefix(line, "[") {
 		if !strings.HasSuffix(line, "]") {
-			return "", true, "unclosed profile header"
+			return "", "", true, "unclosed profile header"
 		}
-		return strings.TrimSpace(line[1 : len(line)-1]), true, ""
+		return strings.TrimSpace(line[1 : len(line)-1]), blockKindLegacy, true, ""
 	}
-	if isNewProfileDirective(line) {
-		rest := strings.TrimSpace(line[len(newProfileDirective):])
-		if rest == "" {
-			return "", true, "missing profile name after ##NEW"
+	if rest, ok := matchHashDirective(line, newTreeDirective); ok {
+		name := stripInlinePathComment(rest)
+		if name == "" {
+			return "", "", true, "missing name after ##NEWTREE"
 		}
-		if strings.ContainsAny(rest, " \t") {
-			return "", true, fmt.Sprintf("invalid profile name %q", rest)
+		if strings.ContainsAny(name, " \t") {
+			return "", "", true, fmt.Sprintf("invalid tree name %q", name)
 		}
-		return rest, true, ""
+		return name, blockKindTree, true, ""
 	}
-	return "", false, ""
+	if rest, ok := matchHashDirective(line, newProfileDirective); ok {
+		name := stripInlinePathComment(rest)
+		if name == "" {
+			return "", "", true, "missing profile name after ##NEW"
+		}
+		if strings.ContainsAny(name, " \t") {
+			return "", "", true, fmt.Sprintf("invalid profile name %q", name)
+		}
+		return name, blockKindNew, true, ""
+	}
+	return "", "", false, ""
+}
+
+func ensureDefaultBlock(cfg *RetaExportConfig) *RetaExportProfile {
+	if prof, ok := cfg.Profiles[presetDefault]; ok {
+		return prof
+	}
+	prof := &RetaExportProfile{Name: presetDefault, Kind: blockKindDefault}
+	cfg.Profiles[presetDefault] = prof
+	cfg.Order = append(cfg.Order, presetDefault)
+	return prof
 }
 
 // ParseRetaExport parses and validates a .retaexport DSL file.
@@ -447,11 +650,14 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 	}
 	var issues []DSLIssue
 	var current *RetaExportProfile
+	activeRule := ruleSectionNone
+	activeFlags := []string{flagAll}
 
 	for idx, rawLine := range strings.Split(normalizeText(raw), "\n") {
 		lineNum := idx + 1
 		line := strings.TrimSpace(rawLine)
-		if rawName, isHeader, errMsg := parseProfileHeader(line); isHeader {
+
+		if rawName, kind, isHeader, errMsg := parseBlockHeader(line); isHeader {
 			if errMsg != "" {
 				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: errMsg})
 				continue
@@ -461,7 +667,12 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("invalid profile name %q", name)})
 				continue
 			}
-			if IsReservedProfileName(name) {
+			if kind == blockKindLegacy {
+				if IsReservedProfileName(name) {
+					issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("profile name %q is reserved and cannot be used in %s", name, RetaExportFileName)})
+					continue
+				}
+			} else if isReservedNewBlockName(name) {
 				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("profile name %q is reserved and cannot be used in %s", name, RetaExportFileName)})
 				continue
 			}
@@ -470,53 +681,154 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 				continue
 			}
 			if existing, ok := cfg.Profiles[name]; ok {
+				if existing.Kind != kind {
+					issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("block name [%s] conflicts with earlier definition on line %d", name, existing.DefinedLine)})
+					continue
+				}
 				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityWarn, Message: fmt.Sprintf("duplicate profile section [%s] (first defined on line %d)", name, existing.DefinedLine)})
 				current = existing
+				activeRule = ruleSectionNone
+				if kind == blockKindTree {
+					activeRule = ruleSectionTreeRoot
+				}
+				activeFlags = []string{flagAll}
 				continue
 			}
-			prof := &RetaExportProfile{Name: name, DefinedLine: lineNum}
+			prof := &RetaExportProfile{Name: name, Kind: kind, DefinedLine: lineNum}
 			cfg.Profiles[name] = prof
 			cfg.Order = append(cfg.Order, name)
 			current = prof
+			activeRule = ruleSectionNone
+			if kind == blockKindTree {
+				activeRule = ruleSectionTreeRoot
+			}
+			activeFlags = []string{flagAll}
 			continue
 		}
+
+		if rest, ok := matchHashDirective(line, includeRuleDirective); ok {
+			if current == nil {
+				current = ensureDefaultBlock(cfg)
+			}
+			flags, flagErr := parseRuleFlags(rest, lineNum)
+			if flagErr != nil {
+				issues = append(issues, *flagErr)
+				continue
+			}
+			activeRule = ruleSectionInclude
+			activeFlags = flags
+			continue
+		}
+		if rest, ok := matchHashDirective(line, detailedRuleDirective); ok {
+			if current == nil {
+				current = ensureDefaultBlock(cfg)
+			}
+			flags, flagErr := parseRuleFlags(rest, lineNum)
+			if flagErr != nil {
+				issues = append(issues, *flagErr)
+				continue
+			}
+			activeRule = ruleSectionDetailed
+			activeFlags = flags
+			continue
+		}
+		if rest, ok := matchHashDirective(line, hiddenRuleDirective); ok {
+			if current == nil {
+				current = ensureDefaultBlock(cfg)
+			}
+			flags, flagErr := parseRuleFlags(rest, lineNum)
+			if flagErr != nil {
+				issues = append(issues, *flagErr)
+				continue
+			}
+			activeRule = ruleSectionHidden
+			activeFlags = flags
+			continue
+		}
+		if rest, ok := matchHashDirective(line, treeRefDirective); ok {
+			if current == nil {
+				current = ensureDefaultBlock(cfg)
+			}
+			if current.Kind == blockKindTree {
+				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "cannot embed ##TREE inside ##NEWTREE"})
+				continue
+			}
+			treeName := strings.ToLower(stripInlinePathComment(rest))
+			if treeName == "" || strings.ContainsAny(treeName, " \t") {
+				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "invalid tree name after ##TREE"})
+				continue
+			}
+			current.Trees = append(current.Trees, TreeRef{Name: treeName, Line: lineNum})
+			activeRule = ruleSectionNone
+			continue
+		}
+
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}
 
 		if current == nil {
-			issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "directive outside any [profile] section"})
+			fields := strings.Fields(line)
+			if len(fields) > 0 {
+				up := strings.ToUpper(fields[0])
+				if up == "INCLUDE" || up == "DETAILED" || up == "HIDDEN" || strings.Contains(line, "=") {
+					issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "directive outside any [profile] section"})
+					continue
+				}
+			}
+			issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "path outside rule section (add ##INCLUDE, ##DETAILED, or ##HIDDEN above)"})
 			continue
 		}
 
 		if key, val, ok := parseDirectiveAssignment(line); ok {
-			switch key {
-			case "extends":
-				if val == "" {
-					issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "extends requires at least one profile name"})
-					continue
-				}
-				current.ExtendsLine = lineNum
-				for _, part := range strings.Split(val, ",") {
-					parent := strings.ToLower(strings.TrimSpace(part))
-					if parent == "" {
-						issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "empty profile name in extends"})
+			if activeRule == ruleSectionNone || key == "extends" || key == "format" || key == "description" {
+				switch key {
+				case "extends":
+					if val == "" {
+						issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "extends requires at least one profile name"})
 						continue
 					}
-					current.Extends = append(current.Extends, parent)
+					current.ExtendsLine = lineNum
+					for _, part := range strings.Split(val, ",") {
+						parent := strings.ToLower(strings.TrimSpace(part))
+						if parent == "" {
+							issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "empty profile name in extends"})
+							continue
+						}
+						current.Extends = append(current.Extends, parent)
+					}
+				case "format":
+					lowFmt := strings.ToLower(val)
+					if !isValidExportFormat(lowFmt) {
+						issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("invalid format %q (expected full, repomap, or tiered)", val)})
+						continue
+					}
+					current.Format = lowFmt
+					current.FormatLine = lineNum
+				case "description":
+					current.Description = strings.Trim(val, `"'`)
+				default:
+					issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("unknown directive %q", key)})
 				}
-			case "format":
-				lowFmt := strings.ToLower(val)
-				if !isValidExportFormat(lowFmt) {
-					issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("invalid format %q (expected full, repomap, or tiered)", val)})
-					continue
-				}
-				current.Format = lowFmt
-				current.FormatLine = lineNum
-			case "description":
-				current.Description = strings.Trim(val, `"'`)
-			default:
-				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("unknown directive %q", key)})
+				continue
+			}
+		}
+
+		if activeRule != ruleSectionNone {
+			rule, issue := parseDSLRuleToken(line, activeFlags, lineNum)
+			if issue != nil {
+				issues = append(issues, *issue)
+				continue
+			}
+			switch activeRule {
+			case ruleSectionTreeRoot:
+				current.TreeTargets = append(current.TreeTargets, rule)
+			case ruleSectionInclude:
+				current.Include = append(current.Include, rule)
+			case ruleSectionDetailed:
+				current.Detailed = append(current.Detailed, rule)
+			case ruleSectionHidden:
+				current.Hidden = append(current.Hidden, rule)
 			}
 			continue
 		}
@@ -526,7 +838,7 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 		arg := strings.TrimSpace(line[len(fields[0]):])
 		switch directive {
 		case "INCLUDE", "DETAILED", "HIDDEN":
-			rule, issue := parseDSLRuleToken(arg, lineNum)
+			rule, issue := parseDSLRuleToken(arg, []string{flagAll}, lineNum)
 			if issue != nil {
 				issues = append(issues, *issue)
 				continue
@@ -578,6 +890,35 @@ func formatDSLIssues(issues []DSLIssue) string {
 	return strings.Join(lines, "; ")
 }
 
+func ruleMatchesMode(flags []string, activeMode string) bool {
+	if len(flags) == 0 {
+		return true
+	}
+	target := strings.ToUpper(strings.TrimSpace(activeMode))
+	if target == "" {
+		target = flagAll
+	}
+	for _, f := range flags {
+		if f == flagAll || f == target {
+			return true
+		}
+	}
+	return false
+}
+
+func activeModeForPreset(presetMode, profileName string, isCodeOnly bool) string {
+	if isCodeOnly || presetMode == presetCode || profileName == presetCode {
+		return flagCode
+	}
+	if presetMode == presetDocs || profileName == presetDocs {
+		return flagDocs
+	}
+	if presetMode == presetTest || profileName == presetTest || profileName == presetTests {
+		return flagTests
+	}
+	return flagAll
+}
+
 type profileResolver struct {
 	cfg     *RetaExportConfig
 	state   map[string]int
@@ -617,10 +958,20 @@ func (r *profileResolver) visit(name string, fromLine int, allowBuiltinSelf bool
 			})
 			return false
 		}
+		if r.cfg != nil {
+			if globalDef := r.cfg.Profiles[presetDefault]; globalDef != nil && name != presetDefault {
+				r.visit(presetDefault, 0, false)
+			}
+		}
 		prof = builtin
 	}
 
 	r.state[key] = 1
+	if (prof.Kind == blockKindNew || prof.Kind == blockKindTree) && len(prof.Extends) == 0 && r.cfg != nil {
+		if globalDef := r.cfg.Profiles[presetDefault]; globalDef != nil {
+			r.visit(presetDefault, 0, false)
+		}
+	}
 	for _, parent := range prof.Extends {
 		extendBuiltinSelf := parent == name && isBuiltinPreset(name) && !allowBuiltinSelf
 		if !r.visit(parent, prof.ExtendsLine, extendBuiltinSelf) {
@@ -638,6 +989,11 @@ func (r *profileResolver) visit(name string, fromLine int, allowBuiltinSelf bool
 
 // ResolveProfile resolves inheritance and compiles rules for a target profile.
 func ResolveProfile(cfg *RetaExportConfig, profileName string) (ResolvedProfile, []DSLIssue) {
+	return ResolveProfileForMode(cfg, profileName, "")
+}
+
+// ResolveProfileForMode resolves rules filtered by active export mode flags.
+func ResolveProfileForMode(cfg *RetaExportConfig, profileName, activeMode string) (ResolvedProfile, []DSLIssue) {
 	target := strings.ToLower(strings.TrimSpace(profileName))
 	if target == "" {
 		target = presetDefault
@@ -652,12 +1008,17 @@ func ResolveProfile(cfg *RetaExportConfig, profileName string) (ResolvedProfile,
 		return ResolvedProfile{}, resolver.issues
 	}
 
-	var incRules, detRules, hidRules []DSLRule
+	var incRules, detRules, hidRules, treeTargetRules []DSLRule
+	var trees []TreeRef
 	var incPatterns []string
 	resolvedFormat := ""
 	presetMode := ""
+	resolvedKind := blockKindDefault
 
 	for _, prof := range resolver.chain {
+		if prof.Name == target {
+			resolvedKind = prof.Kind
+		}
 		if prof.Format != "" {
 			resolvedFormat = prof.Format
 		}
@@ -671,30 +1032,81 @@ func ResolveProfile(cfg *RetaExportConfig, profileName string) (ResolvedProfile,
 				presetMode = presetCode
 			}
 		}
-		for _, rule := range prof.Include {
-			incRules = append(incRules, rule)
-			if !rule.Negated {
-				incPatterns = append(incPatterns, rule.Pattern)
+	}
+
+	modeFlag := strings.ToUpper(strings.TrimSpace(activeMode))
+	if modeFlag == "" {
+		modeFlag = activeModeForPreset(presetMode, target, false)
+	}
+
+	seenTrees := make(map[string]bool)
+	for _, prof := range resolver.chain {
+		for _, tr := range prof.Trees {
+			if !seenTrees[tr.Name] {
+				seenTrees[tr.Name] = true
+				trees = append(trees, tr)
 			}
 		}
-		detRules = append(detRules, prof.Detailed...)
-		hidRules = append(hidRules, prof.Hidden...)
+		treeTargetRules = append(treeTargetRules, prof.TreeTargets...)
+		for _, rule := range prof.Include {
+			if ruleMatchesMode(rule.Flags, modeFlag) {
+				incRules = append(incRules, rule)
+				if !rule.Negated {
+					incPatterns = append(incPatterns, rule.Pattern)
+				}
+			}
+		}
+		for _, rule := range prof.Detailed {
+			if ruleMatchesMode(rule.Flags, modeFlag) {
+				detRules = append(detRules, rule)
+			}
+		}
+		for _, rule := range prof.Hidden {
+			if ruleMatchesMode(rule.Flags, modeFlag) {
+				hidRules = append(hidRules, rule)
+			}
+		}
 	}
 
 	if resolvedFormat == "" {
 		resolvedFormat = formatFull
 	}
+	compTargets, targetIssues := compileDSLRules(treeTargetRules)
 	compInc, incIssues := compileDSLRules(incRules)
 	compDet, detIssues := compileDSLRules(detRules)
 	compHid, hidIssues := compileDSLRules(hidRules)
-	issues := append(resolver.issues, incIssues...)
+
+	issues := append(resolver.issues, targetIssues...)
+	issues = append(issues, incIssues...)
 	issues = append(issues, detIssues...)
 	issues = append(issues, hidIssues...)
 
+	for _, tr := range trees {
+		if cfg == nil {
+			issues = append(issues, DSLIssue{
+				Line:     tr.Line,
+				Severity: severityError,
+				Message:  fmt.Sprintf("unknown tree [%s] referenced by ##TREE", tr.Name),
+			})
+			continue
+		}
+		tProf, ok := cfg.Profiles[tr.Name]
+		if !ok || tProf.Kind != blockKindTree {
+			issues = append(issues, DSLIssue{
+				Line:     tr.Line,
+				Severity: severityError,
+				Message:  fmt.Sprintf("unknown tree [%s] referenced by ##TREE", tr.Name),
+			})
+		}
+	}
+
 	return ResolvedProfile{
 		Name:            target,
+		Kind:            resolvedKind,
 		Format:          resolvedFormat,
 		PresetMode:      presetMode,
+		Trees:           trees,
+		TreeTargets:     compTargets,
 		Include:         compInc,
 		Detailed:        compDet,
 		Hidden:          compHid,
@@ -702,14 +1114,14 @@ func ResolveProfile(cfg *RetaExportConfig, profileName string) (ResolvedProfile,
 	}, issues
 }
 
-// ValidateRetaExport validates all profile definitions and inheritance chains.
+// ValidateRetaExport validates all profile definitions and tree references.
 func ValidateRetaExport(cfg *RetaExportConfig) []DSLIssue {
 	if cfg == nil {
 		return nil
 	}
 	var all []DSLIssue
 	for _, name := range cfg.Order {
-		_, issues := ResolveProfile(cfg, name)
+		_, issues := ResolveProfileForMode(cfg, name, flagAll)
 		all = append(all, issues...)
 	}
 	return all
@@ -734,23 +1146,29 @@ func AvailableProfiles(cfg *RetaExportConfig) []string {
 	return out
 }
 
-// ConvertExportIgnoreToRetaExport converts legacy .exportignore rules to .retaexport DSL.
+// ConvertExportIgnoreToRetaExport converts legacy .exportignore rules to .retaexport v3 DSL.
 func ConvertExportIgnoreToRetaExport(raw string) string {
 	rules := parseExportIgnore(raw)
 	var b strings.Builder
-	b.WriteString("# .retaexport — migrated from .exportignore\n")
-	fmt.Fprintf(&b, "%s%d\n\n", schemaVersionHeaderPrefix, CurrentConfigSchemaVersion)
-	b.WriteString("[default]\n")
-	for _, pat := range rules.Hidden {
-		fmt.Fprintf(&b, "HIDDEN %s\n", pat)
+	b.WriteString(extractRetaExportManagedBlock())
+	b.WriteString("\n# Migrated from .exportignore\n")
+	if len(rules.Hidden) > 0 {
+		b.WriteString("\n##HIDDEN\n")
+		for _, pat := range rules.Hidden {
+			fmt.Fprintf(&b, "%s\n", pat)
+		}
 	}
-	for _, pat := range rules.Detailed {
-		fmt.Fprintf(&b, "DETAILED %s\n", pat)
+	if len(rules.Detailed) > 0 {
+		b.WriteString("\n##DETAILED\n")
+		for _, pat := range rules.Detailed {
+			fmt.Fprintf(&b, "%s\n", pat)
+		}
 	}
-	for _, pat := range rules.Include {
-		fmt.Fprintf(&b, "INCLUDE %s\n", pat)
+	if len(rules.Include) > 0 {
+		b.WriteString("\n##INCLUDE\n")
+		for _, pat := range rules.Include {
+			fmt.Fprintf(&b, "%s\n", pat)
+		}
 	}
-	b.WriteString("\n[docs]\nextends = docs\n")
-	b.WriteString("\n[test]\nextends = test\n")
 	return b.String()
 }

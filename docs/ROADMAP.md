@@ -13,9 +13,9 @@
 - [x] Return typed exit codes / structured errors so host propagates status cleanly without duplicate error printing
 
 ### `.retaexport` Profile Engine & Clipboard Suffix
-- [x] Enforce a reserved built-in command registry (`c`, `code`, etc.) during `.retaexport` parsing: fail fast with a clear terminal error if `##NEW <reserved>` is defined, explicitly stating the name is reserved and cannot be used in `.retaexport` (blocking overrides on `export-c`, `export-code`, etc.)
-- [x] Support trailing `-c` auto-clipboard suffix on custom export profiles (`export-<user-cmd>-c`): preserve built-in `export-c` behavior, strip `-c` before profile lookup, and route output directly through clipboard copy
-- [x] Reject `##NEW *-c` definitions during `.retaexport` parsing with an explicit validation error to prevent ambiguous collisions between user profile names and the `-c` suffix
+- [x] Support v3 `.retaexport` block syntax (`##NEW <name>` -> `export_<name>.md`, `##NEWTREE <name>` -> `tree_<name>.md`), rule sections (`##INCLUDE`, `##DETAILED`, `##HIDDEN`) with combinable mode flags (`ALL`, `CODE`, `DOCS`, `TESTS`; priority `HIDDEN > DETAILED > INCLUDE`), and `##TREE <name>` embedding with inline excluded-extension summaries
+- [x] Enforce reserved built-in command names (`c`, `code`, `docs`, `test`, `tests`, `clean`, `clean-exports`, `map`, `repomap`, `default`) and `*-c` suffix collisions during `.retaexport` parsing
+- [x] Support trailing `-c` auto-clipboard suffix on custom export and tree profiles (`export-<user-cmd>-c`): preserve built-in `export-c` behavior, strip `-c` before profile lookup, and route output directly through clipboard copy
 
 ### Host Protocol Hooks (Library Providers)
 - [x] **Scaffolding & Migration Hook (`Scaffold` / `Migrate`):** Own starter templates (e.g. `.exportignore`, `.retaexport`) and versioned `--update` migrations, returning virtual file specs / patch ops (no direct disk writes) and declaring ignore patterns for secret/git hygiene
@@ -23,6 +23,7 @@
 - [x] **Diagnostic Hook (`Diagnose(ctx, opts)`):** Timeout-guarded, panic-safe health check provider returning standardized statuses (`OK`, `Warn`, `Error`, `Skipped`) for `.retaexport` / template validity without failing headless CI environments on optional dependencies
 
 ### Testing & Hardening
-- [x] Add unit and simulation tests for `.retaexport` reserved-profile errors (`##NEW c`, `##NEW code`, `##NEW *-c`) and `export-<cmd>-c` clipboard handoff
+- [x] Add unit and simulation tests for `.retaexport` v3 rules/flags, `##NEWTREE` / `##TREE` inline summaries, reserved-profile errors, and `export-<cmd>-c` clipboard handoff
 - [x] Add contract tests covering `Scaffold`/`Migrate`, `Complete`, and `Diagnose` hooks (including timeout, invalid syntax, and BOM/CRLF edge cases)
+- [x] Fix `classifyFileRole` in `repomap.go` so nested `lib.rs` files classify as `core` instead of `entrypoint`
 - [x] Ensure `go.mod` versioning and module contracts release cleanly without relying on local `replace` directives

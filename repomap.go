@@ -184,8 +184,11 @@ func classifyFileRole(relPosix string) string {
 	if strings.HasPrefix(low, "cmd/") && strings.HasSuffix(lowBase, ".go") {
 		return roleEntrypoint
 	}
+	if low == "lib.rs" || low == "src/lib.rs" {
+		return roleEntrypoint
+	}
 	switch lowBase {
-	case "main.go", "main.py", "app.py", "server.py", "main.ts", "main.js", "index.ts", "index.js", "main.rs", "lib.rs", "cli.go", "cli.py":
+	case "main.go", "main.py", "app.py", "server.py", "main.ts", "main.js", "index.ts", "index.js", "main.rs", "cli.go", "cli.py":
 		return roleEntrypoint
 	}
 	if isDocFilename(clean, base) {
@@ -577,6 +580,9 @@ func renderRepoMapExport(in exportRenderInput) ([]byte, int64) {
 	fmt.Fprintf(&out, "**Root:** `%s`\n\n", in.root)
 	fmt.Fprintf(&out, "**Files:** %d\n\n", in.totalFiles)
 	out.WriteString("---\n\n")
+	if len(in.trees) > 0 {
+		writeEmbeddedTrees(&out, in.trees)
+	}
 	writeRepoMapSection(&out, in.root, entries, in.skipped, in.summaries)
 	return out.Bytes(), totalBytes
 }
@@ -591,6 +597,9 @@ func renderTieredExport(in exportRenderInput) ([]byte, int64) {
 	fmt.Fprintf(&out, "**Root:** `%s`\n\n", in.root)
 	fmt.Fprintf(&out, "**Files:** %d\n\n", in.totalFiles)
 	out.WriteString("---\n\n")
+	if len(in.trees) > 0 {
+		writeEmbeddedTrees(&out, in.trees)
+	}
 	writeRepoMapSection(&out, in.root, entries, in.skipped, in.summaries)
 	out.WriteString("\n---\n\n")
 

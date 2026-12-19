@@ -45,9 +45,61 @@ func TestStarterTemplatesScaffoldAndMigrate(t *testing.T) {
 	if len(updPlan.Patches) != 2 {
 		t.Fatalf("expected 2 patch ops, got %+v", updPlan.Patches)
 	}
-	assertContains(t, string(updPlan.Files[0].Content), schemaVersionHeaderPrefix+"2")
+	assertContains(t, string(updPlan.Files[0].Content), managedBlockStartMarker)
+	assertContains(t, string(updPlan.Files[0].Content), managedBlockEndMarker)
+	assertContains(t, string(updPlan.Files[0].Content), schemaVersionHeaderPrefix+"3")
 	assertContains(t, string(updPlan.Files[0].Content), "HIDDEN .env")
 	assertContains(t, string(updPlan.Files[1].Content), DetailedHeading)
+
+	staleBlock := strings.Join([]string{
+		managedBlockStartMarker,
+		"# old managed comment",
+		managedBlockEndMarker,
+		"",
+		"##NEW custom",
+		"##HIDDEN",
+		"secrets/",
+	}, "\n") + "\n"
+	refreshPlan, err := Scaffold(ScaffoldOptions{
+		Update:        true,
+		TargetVersion: CurrentConfigSchemaVersion,
+		ExistingFiles: map[string][]byte{
+			RetaExportFileName: []byte(staleBlock),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Scaffold managed block refresh failed: %v", err)
+	}
+	if len(refreshPlan.Patches) != 1 || refreshPlan.Files[0].Action != patchUpdate {
+		t.Fatalf("expected managed block update, got %+v", refreshPlan)
+	}
+	refreshedText := string(refreshPlan.Files[0].Content)
+	assertContains(t, refreshedText, "DO NOT EDIT THIS BLOCK")
+	assertContains(t, refreshedText, "##NEW custom\n##HIDDEN\nsecrets/")
+	if strings.Contains(refreshedText, "# old managed comment") {
+		t.Fatalf("stale managed comment must be replaced:\n%s", refreshedText)
+	}
+
+	noopPlan, err := Scaffold(ScaffoldOptions{
+		Update:        true,
+		TargetVersion: CurrentConfigSchemaVersion,
+		ExistingFiles: map[string][]byte{
+			RetaExportFileName: []byte(defaultRetaExportTemplate),
+		},
+	})
+	if err != nil || len(noopPlan.Patches) != 0 || noopPlan.Files[0].Action != "unchanged" {
+		t.Fatalf("expected unchanged plan for up-to-date .retaexport, got %+v err=%v", noopPlan, err)
+	}
+
+	if _, badErr := Scaffold(ScaffoldOptions{
+		Update:        true,
+		TargetVersion: CurrentConfigSchemaVersion,
+		ExistingFiles: map[string][]byte{
+			RetaExportFileName: []byte(managedBlockStartMarker + "\n##HIDDEN\n.env\n"),
+		},
+	}); badErr == nil {
+		t.Fatal("expected error for unclosed managed block marker")
+	}
 
 	writeTestFile(t, filepath.Join(proj, ".exportignore"), "secret.txt\n")
 	migPlan, err := Migrate(MigrateOptions{Root: proj})
@@ -68,13 +120,12 @@ func TestStarterTemplatesScaffoldAndMigrate(t *testing.T) {
 	if filepath.Base(newPath) != RetaExportFileName {
 		t.Fatalf("newPath = %q, want %s", newPath, RetaExportFileName)
 	}
-	assertContains(t, migrated, "[default]")
-	assertContains(t, migrated, "DETAILED secret.txt")
+	assertContains(t, migrated, "##DETAILED\nsecret.txt")
 }
 
 func TestCompleteSignalsSanitizationAndTimeout(t *testing.T) {
 	proj := t.TempDir()
-	writeTestFile(t, filepath.Join(proj, ".retaexport"), "[default]\nHIDDEN .env\n[frontend]\nextends = default\n")
+	writeTestFile(t, filepath.Join(proj, ".retaexport"), "##HIDDEN\n.env\n##NEW frontend\n##HIDDEN\nserver/\n##NEWTREE assets\nassets/\n")
 
 	ctx := context.Background()
 	opt := CompletionOptions{Root: proj}
@@ -89,7 +140,9 @@ func TestCompleteSignalsSanitizationAndTimeout(t *testing.T) {
 		{"profile_flag", []string{"--profile", "front"}, 1, CompletionDirectiveCandidates, "frontend"},
 		{"format_flag", []string{"--format", "t"}, 1, CompletionDirectiveCandidates, "tiered"},
 		{"subcommand_with_c_variant", []string{"export-front"}, 0, CompletionDirectiveCandidates, "export-frontend-c"},
-		{"path_flag_fallback", []string{"-r", "src/"}, 1, CompletionDirectiveFallbackFiles, ""},
+		{"tree_subcommand_with_c_variant", []string{"export-asset"}, 0, CompletionDirectiveCandidates, "export-assets-c"},
+		{"dir_flag_fallback", []string{"-r", "src/"}, 1, CompletionDirectiveFallbackDirs, ""},
+		{"output_flag_fallback", []string{"-o", "out.md"}, 1, CompletionDirectiveFallbackFiles, ""},
 		{"no_matches_signal", []string{"--profile", "zzz-missing"}, 1, CompletionDirectiveNoMatches, ""},
 	}
 
@@ -120,7 +173,7 @@ func TestCompleteSignalsSanitizationAndTimeout(t *testing.T) {
 
 func TestExportsHandoffAndDiagnoseSafety(t *testing.T) {
 	proj := t.TempDir()
-	writeTestFile(t, filepath.Join(proj, ".retaexport"), "[default]\nHIDDEN .env\n[frontend]\nextends = default\n")
+	writeTestFile(t, filepath.Join(proj, ".retaexport"), "##HIDDEN\n.env\n##NEW frontend\n##HIDDEN\nserver/\n")
 
 	expDir := ExportsDir(proj, "exports")
 	if expDir != filepath.Join(resolveAbs(proj), "exports") {
