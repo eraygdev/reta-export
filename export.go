@@ -89,6 +89,7 @@ type Deps struct {
 	HomeDir          func() (string, error)
 	ConfirmYes       func(w io.Writer, prompt string) bool
 	RequireSignature func(targetDir string) error
+	CopyFile         func(path string) error
 }
 
 type tokenCost struct {
@@ -140,7 +141,7 @@ var includeNames = map[string]bool{
 	".prettierignore": true, ".eslintrc": true, ".eslintrc.js": true, ".eslintrc.json": true, ".stylelintrc": true,
 	"docker-compose.yml": true, "docker-compose.yaml": true, "compose.yml": true, "compose.yaml": true,
 	"Procfile": true, "fly.toml": true, "netlify.toml": true, "vercel.json": true,
-	".dockerignore": true, ".exportignore": true, ".gitignore": true, ".gitattributes": true, ".gitmodules": true,
+	".dockerignore": true, ".exportignore": true, ".retaexport": true, ".gitignore": true, ".gitattributes": true, ".gitmodules": true,
 	"AGENTS.md": true, "CLAUDE.md": true,
 }
 
@@ -212,8 +213,11 @@ type scanConfig struct {
 	root         string
 	include      []string
 	exportignore ExportIgnoreRules
+	profile      ResolvedProfile
+	hasDSL       bool
 	skipAbs      string
 	codeOnly     bool
+	presetMode   string
 }
 
 type segmentInput struct {
@@ -281,8 +285,11 @@ func printHelp(w io.Writer) {
 	fmt.Fprintln(w, "  -o, --output FILE     Explicit output markdown path")
 	fmt.Fprintln(w, "      --max-size SIZE   Max file size to include (default: 2M)")
 	fmt.Fprintln(w, "      --include GLOB    Glob pattern to filter files (repeatable)")
+	fmt.Fprintln(w, "  -p, --profile NAME    Profile or preset (default, code, docs, test, repomap)")
+	fmt.Fprintln(w, "      --format FMT      Output format: full, repomap, or tiered (default: full)")
 	fmt.Fprintln(w, "      --code            Exclude test files/dirs and documentation")
 	fmt.Fprintln(w, "      --warn-mb NUM     Warn if total exported MB exceeds NUM (default: 0.8)")
+	fmt.Fprintln(w, "  -c, --copy            Copy generated export path via host clipboard hook")
 	fmt.Fprintln(w, "      --clean           Remove existing export file before regenerating")
 	fmt.Fprintln(w, "      --clean-exports   Remove all files inside exports/ (with confirmation)")
 	fmt.Fprintln(w, "  -h, --help            Show this help message")
@@ -744,6 +751,34 @@ func lessFold(a, b string) bool {
 	return len(a[i:]) < len(b[j:])
 }
 
+func (c scanConfig) isHiddenMatch(relPosix string, isDir bool, legacy []compiledIgnorePattern) bool {
+	if c.hasDSL {
+		return matchesDSLPatterns(relPosix, isDir, c.profile.Hidden)
+	}
+	return matchesCompiledIgnore(relPosix, isDir, legacy)
+}
+
+func (c scanConfig) isDetailedMatch(relPosix string, isDir bool, legacy []compiledIgnorePattern) bool {
+	if c.hasDSL {
+		return matchesDSLPatterns(relPosix, isDir, c.profile.Detailed)
+	}
+	return matchesCompiledIgnore(relPosix, isDir, legacy)
+}
+
+func (c scanConfig) isForceIncludeDir(relPosix string, legacy []compiledIgnorePattern) bool {
+	if c.hasDSL {
+		return matchesDSLPatterns(relPosix, true, c.profile.Include) || hasDSLIncludeSubpath(relPosix, c.profile.Include)
+	}
+	return matchesCompiledIgnore(relPosix, true, legacy) || hasIncludeSubpath(relPosix, c.exportignore.Include)
+}
+
+func (c scanConfig) isForceIncludeFile(relPosix string, legacy []compiledIgnorePattern) bool {
+	if c.hasDSL {
+		return matchesDSLForceIncludeFile(relPosix, c.profile.Include)
+	}
+	return matchesForceIncludeFile(relPosix, legacy)
+}
+
 func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 	var files []string
 	var skipped []sizedPath
@@ -782,13 +817,11 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 				if cfg.codeOnly && isCodeExcluded(relPosix, true) {
 					continue
 				}
-				if matchesCompiledIgnore(relPosix, true, hiddenRules) {
+				if cfg.isHiddenMatch(relPosix, true, hiddenRules) {
 					continue
 				}
-				isForceDir := matchesCompiledIgnore(relPosix, true, forceIncludeRules) ||
-					hasIncludeSubpath(relPosix, cfg.exportignore.Include)
-				if !isForceDir {
-					if matchesCompiledIgnore(relPosix, true, detailedRules) {
+				if !cfg.isForceIncludeDir(relPosix, forceIncludeRules) {
+					if cfg.isDetailedMatch(relPosix, true, detailedRules) {
 						summaries = append(summaries, sizedPath{Path: full, Size: dirTotalSize(full)})
 						continue
 					}
@@ -814,20 +847,26 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 				if cfg.codeOnly && isCodeExcluded(relPosix, false) {
 					continue
 				}
-				if matchesCompiledIgnore(relPosix, false, hiddenRules) {
+				if cfg.isHiddenMatch(relPosix, false, hiddenRules) {
 					continue
 				}
 			}
-			if isForceIncludedFileAllowed(name) && matchesForceIncludeFile(relPosix, forceIncludeRules) {
+			if isForceIncludedFileAllowed(name) && cfg.isForceIncludeFile(relPosix, forceIncludeRules) {
 				if matchesCompiledInclude(relPosix, includeRules) {
 					files = append(files, full)
 				}
 				continue
 			}
-			if matchesCompiledIgnore(relPosix, false, detailedRules) {
+			if cfg.isDetailedMatch(relPosix, false, detailedRules) {
 				if info, err := entry.Info(); err == nil {
 					skipped = append(skipped, sizedPath{Path: full, Size: info.Size()})
 				}
+				continue
+			}
+			if cfg.presetMode == presetDocs && !isDocFilename(relPosix, name) {
+				continue
+			}
+			if cfg.presetMode == presetTest && !isTestPath(relPosix, name) {
 				continue
 			}
 			if isExcludedFile(full) {
@@ -1414,23 +1453,92 @@ func renderExportMarkdown(in exportRenderInput) ([]byte, int64) {
 	return out.Bytes(), totalBytes
 }
 
+func isSubcommandArg(arg string) bool {
+	return arg == "export" || strings.HasPrefix(arg, "export-")
+}
+
+type invocationConfig struct {
+	shouldClean        bool
+	shouldCleanExports bool
+	shouldCopy         bool
+	isCodeOnly         bool
+	profile            string
+}
+
+func resolveInvocationCommand(cmdName string, dslCfg *RetaExportConfig) invocationConfig {
+	cmd := strings.ToLower(strings.TrimSpace(cmdName))
+	cmd = strings.TrimSuffix(cmd, ".exe")
+	switch cmd {
+	case "", "export", "reta-export":
+		return invocationConfig{}
+	case "export-clean":
+		return invocationConfig{shouldClean: true}
+	case "export-clean-exports":
+		return invocationConfig{shouldCleanExports: true}
+	case "export-c":
+		return invocationConfig{shouldCopy: true}
+	case "export-code":
+		return invocationConfig{isCodeOnly: true}
+	case "export-code-c":
+		return invocationConfig{isCodeOnly: true, shouldCopy: true}
+	}
+
+	if !strings.HasPrefix(cmd, "export-") {
+		return invocationConfig{}
+	}
+	rest := strings.TrimPrefix(cmd, "export-")
+	var copyAfter bool
+	hasExplicitProfile := dslCfg != nil && dslCfg.Profiles[rest] != nil
+	if !hasExplicitProfile && strings.HasSuffix(rest, "-c") && len(rest) > 2 {
+		copyAfter = true
+		rest = strings.TrimSuffix(rest, "-c")
+	}
+	if rest == "map" {
+		rest = presetRepoMap
+	}
+	if rest == presetCode {
+		return invocationConfig{isCodeOnly: true, shouldCopy: copyAfter}
+	}
+	return invocationConfig{profile: rest, shouldCopy: copyAfter}
+}
+
 // Run executes the standalone export CLI.
 func Run(args []string) error {
 	return RunWithDeps(args, Deps{})
 }
 
+// RunInvocation executes a named export subcommand or profile invocation.
+func RunInvocation(cmdName string, args []string) error {
+	return RunInvocationWithDeps(cmdName, args, Deps{})
+}
+
+// RunInvocationWithDeps executes a named export subcommand using injected dependencies.
+func RunInvocationWithDeps(cmdName string, args []string, deps Deps) error {
+	return runExportWithCommand(cmdName, args, deps)
+}
+
 // RunWithDeps exports project files using injected dependencies.
 func RunWithDeps(args []string, deps Deps) error {
+	if len(args) > 0 && isSubcommandArg(args[0]) {
+		return runExportWithCommand(args[0], args[1:], deps)
+	}
+	return runExportWithCommand("", args, deps)
+}
+
+func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 	deps = normalizeDeps(deps)
 
 	parser := newFlagParser()
 	var showHelp bool
 	var shouldClean bool
 	var shouldCleanExports bool
+	var shouldCopy bool
 	var isCodeOnly bool
 	rootArg := "."
 	dirArg := "exports"
 	outputArg := ""
+	profileArg := ""
+	formatArg := ""
 	maxSizeStr := defaultMaxFileSize
 	var includeArgs []string
 	warnMBStr := defaultWarnMB
@@ -1438,10 +1546,13 @@ func RunWithDeps(args []string, deps Deps) error {
 	parser.Bool(&showHelp, "help", "h")
 	parser.Bool(&shouldClean, "clean", "")
 	parser.Bool(&shouldCleanExports, "clean-exports", "")
+	parser.Bool(&shouldCopy, "copy", "c")
 	parser.Bool(&isCodeOnly, "code", "")
 	parser.String(&rootArg, "root", "r")
 	parser.String(&dirArg, "dir", "d")
 	parser.String(&outputArg, "output", "o")
+	parser.String(&profileArg, "profile", "p")
+	parser.String(&formatArg, "format", "")
 	parser.String(&maxSizeStr, "max-size", "")
 	parser.StringSlice(&includeArgs, "include", "")
 	parser.String(&warnMBStr, "warn-mb", "")
@@ -1456,6 +1567,10 @@ func RunWithDeps(args []string, deps Deps) error {
 	}
 	if len(pos) > 0 {
 		return exitErr(2, "unexpected argument: %s", pos[0])
+	}
+
+	if formatArg != "" && !isValidExportFormat(formatArg) {
+		return exitErr(2, "invalid --format value %q (expected full, repomap, or tiered)", formatArg)
 	}
 
 	warnMB, err := strconv.ParseFloat(warnMBStr, 64)
@@ -1485,6 +1600,28 @@ func RunWithDeps(args []string, deps Deps) error {
 		}
 	}
 
+	dslCfg, parseIssues, hasDSL, err := loadRetaExport(root)
+	if err != nil {
+		return wrapErr(1, err, "loading %s from %s", RetaExportFileName, root)
+	}
+
+	inv := resolveInvocationCommand(cmdName, dslCfg)
+	if inv.shouldClean {
+		shouldClean = true
+	}
+	if inv.shouldCleanExports {
+		shouldCleanExports = true
+	}
+	if inv.shouldCopy {
+		shouldCopy = true
+	}
+	if inv.isCodeOnly {
+		isCodeOnly = true
+	}
+	if profileArg == "" && inv.profile != "" {
+		profileArg = inv.profile
+	}
+
 	if shouldCleanExports {
 		return cleanExportsDir(root, filepath.Dir(output), deps)
 	}
@@ -1498,17 +1635,78 @@ func RunWithDeps(args []string, deps Deps) error {
 		}
 	}
 
-	exportignore, err := loadExportignore(root)
-	if err != nil {
-		return wrapErr(1, err, "loading .exportignore from %s", root)
+	if hasDSL {
+		if errs := filterDSLErrors(parseIssues); len(errs) > 0 {
+			return exitErr(1, "invalid %s: %s", RetaExportFileName, formatDSLIssues(errs))
+		}
 	}
+
+	targetProfile := strings.ToLower(strings.TrimSpace(profileArg))
+	if targetProfile == "" {
+		if isCodeOnly {
+			targetProfile = presetCode
+		} else {
+			targetProfile = presetDefault
+		}
+	}
+
+	var resolved ResolvedProfile
+	var exportignore ExportIgnoreRules
+	activePresetMode := ""
+	activeCodeOnly := isCodeOnly
+
+	if hasDSL {
+		lookupProfile := targetProfile
+		if isCodeOnly && profileArg == "" && dslCfg.Profiles[presetCode] == nil {
+			lookupProfile = presetDefault
+		}
+		var resolveIssues []DSLIssue
+		resolved, resolveIssues = ResolveProfile(dslCfg, lookupProfile)
+		if errs := filterDSLErrors(resolveIssues); len(errs) > 0 {
+			return exitErr(1, "profile [%s] error: %s", lookupProfile, formatDSLIssues(errs))
+		}
+		activePresetMode = resolved.PresetMode
+		if activePresetMode == presetCode {
+			activeCodeOnly = true
+		}
+	} else {
+		if targetProfile != presetDefault {
+			var resolveIssues []DSLIssue
+			resolved, resolveIssues = ResolveProfile(nil, targetProfile)
+			if errs := filterDSLErrors(resolveIssues); len(errs) > 0 {
+				return exitErr(1, "profile [%s] error: %s", targetProfile, formatDSLIssues(errs))
+			}
+			activePresetMode = resolved.PresetMode
+			if activePresetMode == presetCode {
+				activeCodeOnly = true
+			}
+		}
+		exportignore, err = loadExportignore(root)
+		if err != nil {
+			return wrapErr(1, err, "loading .exportignore from %s", root)
+		}
+	}
+
+	activeFormat := strings.ToLower(strings.TrimSpace(formatArg))
+	if activeFormat == "" {
+		if resolved.Format != "" {
+			activeFormat = resolved.Format
+		} else {
+			activeFormat = formatFull
+		}
+	}
+
 	fmt.Fprintf(deps.Stdout, "Scanning: %s\n", root)
 	fmt.Fprintf(deps.Stdout, "Output:   %s\n", output)
 	fmt.Fprintf(deps.Stdout, "Max size: %s\n", humanSize(float64(maxSize)))
-	ruleCount := len(exportignore.Detailed) + len(exportignore.Hidden) + len(exportignore.Include)
-	if ruleCount > 0 {
-		fmt.Fprintf(deps.Stdout, "Ignore:   %d rules from .exportignore (%d detailed, %d hidden, %d include)\n",
-			ruleCount, len(exportignore.Detailed), len(exportignore.Hidden), len(exportignore.Include))
+	if hasDSL {
+		fmt.Fprintf(deps.Stdout, "Profile:  %s (format: %s, source: %s)\n", resolved.Name, activeFormat, RetaExportFileName)
+	} else {
+		ruleCount := len(exportignore.Detailed) + len(exportignore.Hidden) + len(exportignore.Include)
+		if ruleCount > 0 {
+			fmt.Fprintf(deps.Stdout, "Ignore:   %d rules from .exportignore (%d detailed, %d hidden, %d include)\n",
+				ruleCount, len(exportignore.Detailed), len(exportignore.Hidden), len(exportignore.Include))
+		}
 	}
 	fmt.Fprintln(deps.Stdout)
 
@@ -1516,8 +1714,11 @@ func RunWithDeps(args []string, deps Deps) error {
 		root:         root,
 		include:      includeArgs,
 		exportignore: exportignore,
+		profile:      resolved,
+		hasDSL:       hasDSL,
 		skipAbs:      output,
-		codeOnly:     isCodeOnly,
+		codeOnly:     activeCodeOnly,
+		presetMode:   activePresetMode,
 	})
 	if len(files) == 0 {
 		return exitErr(1, "No matching files.")
@@ -1536,15 +1737,35 @@ func RunWithDeps(args []string, deps Deps) error {
 		return wrapErr(1, err, "creating output dir")
 	}
 
-	rendered, totalBytes := renderExportMarkdown(exportRenderInput{
+	renderIn := exportRenderInput{
 		root:       root,
 		totalFiles: len(files),
 		valid:      valid,
 		skipped:    skipped,
 		summaries:  summaries,
-	})
+	}
+	var rendered []byte
+	var totalBytes int64
+	switch activeFormat {
+	case formatRepoMap:
+		rendered, totalBytes = renderRepoMapExport(renderIn)
+	case formatTiered:
+		rendered, totalBytes = renderTieredExport(renderIn)
+	default:
+		rendered, totalBytes = renderExportMarkdown(renderIn)
+	}
+
 	if err := os.WriteFile(output, rendered, defaultFilePerm); err != nil {
 		return wrapErr(1, err, "writing %s", output)
+	}
+
+	if shouldCopy {
+		if deps.CopyFile == nil {
+			return exitErr(1, "clipboard copy callback is not configured")
+		}
+		if copyErr := deps.CopyFile(output); copyErr != nil {
+			return wrapErr(1, copyErr, "copying export to clipboard")
+		}
 	}
 
 	sizeMB := float64(totalBytes) / bytesPerMB
@@ -1558,7 +1779,7 @@ func RunWithDeps(args []string, deps Deps) error {
 
 	if sizeMB > warnMB {
 		fmt.Fprintf(deps.Stdout, "\nWarning: %.2f MB exceeds %.1f MB threshold.\n", sizeMB, warnMB)
-		fmt.Fprintln(deps.Stdout, "Add .exportignore rules or narrow with --include.")
+		fmt.Fprintln(deps.Stdout, "Add .retaexport / .exportignore rules or narrow with --include.")
 	}
 	return nil
 }

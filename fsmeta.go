@@ -102,6 +102,7 @@ var specialFileLanguageMap = map[string]string{
 	".env.template":       "bash",
 	".gitignore":          "bash",
 	".exportignore":       "bash",
+	".retaexport":         "ini",
 	".dockerignore":       "bash",
 	".editorconfig":       "bash",
 	".nvmrc":              "bash",
@@ -216,4 +217,40 @@ func equalFoldOS(a, b string) bool {
 
 func equalPath(a, b string) bool {
 	return equalFoldOS(filepath.Clean(a), filepath.Clean(b))
+}
+
+func isDocFilename(relPosix, name string) bool {
+	if name == "AGENTS.md" || name == "CLAUDE.md" {
+		return true
+	}
+	clean := strings.Trim(filepath.ToSlash(relPosix), "/")
+	if clean == "docs" || strings.HasPrefix(clean, "docs/") {
+		return true
+	}
+	low := strings.ToLower(name)
+	if strings.HasPrefix(low, "readme") ||
+		strings.HasPrefix(low, "changelog") ||
+		strings.HasPrefix(low, "license") ||
+		strings.HasPrefix(low, "licence") ||
+		low == "notice" || low == "authors" || low == "maintainers" {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".md", ".markdown", ".mdx", ".rst", ".adoc", ".asciidoc", ".txt":
+		return true
+	}
+	return false
+}
+
+func isTestPath(relPosix, name string) bool {
+	if isTestFilename(name) {
+		return true
+	}
+	clean := strings.Trim(filepath.ToSlash(relPosix), "/")
+	for _, seg := range strings.Split(clean, "/") {
+		if isTestDir(seg) {
+			return true
+		}
+	}
+	return false
 }

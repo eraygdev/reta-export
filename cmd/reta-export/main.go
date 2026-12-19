@@ -4,12 +4,20 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	retaexport "github.com/eraygdev/reta-export"
 )
 
 func main() {
-	err := retaexport.Run(os.Args[1:])
+	invokedName := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
+	var err error
+	if strings.HasPrefix(invokedName, "export-") {
+		err = retaexport.RunInvocation(invokedName, os.Args[1:])
+	} else {
+		err = retaexport.Run(os.Args[1:])
+	}
 	if err == nil {
 		os.Exit(0)
 	}

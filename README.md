@@ -1,198 +1,86 @@
-<!--
-═══════════════════════════════════════════════════════════════════════════
-AI INSTRUCTIONS — read before filling this template:
+# reta-export
 
-1. Replace every [BRACKETED_PLACEHOLDER] with real content verified from the codebase.
-2. Delete sections, table rows, and badges that do not apply:
-   - No Docker Hub image → remove Docker Pulls badge.
-   - No GitHub Releases binaries → remove Total / Linux / macOS / Windows download badges.
-   - No screenshots, GIFs, or demo images found in the repo (e.g. docs/screenshots/, assets/) → remove the Screenshots section. Do NOT invent image paths.
-   - Simple script/library → remove Architecture section if redundant.
-   - CLI, C app, algorithm benchmark, or dataset repo → delete API/Port/Database lines and adapt Quick Start / Usage / Development commands (e.g., gcc, go build, pytest, npm) instead of forcing `make`.
-3. Keep ONLY the Usage subsection(s) that match the project (API, CLI, or Library).
-4. Never leave empty `]()` links on static badges; use `![Alt](url)` for non-clickable badges.
-5. Do NOT leave "TBD" in the final public README. Either ask/verify the missing detail or remove the unfinished line/section.
-6. Verify that a `LICENSE` file actually exists in the repo before linking to `(LICENSE)`.
-7. Remove all <!-- HTML comments -->, including this block, from the final output.
-8. Keep the tone factual, concise, and engineering-focused. No marketing fluff.
-9. Preserve markdown structure cleanly (headings, tables, fenced code blocks).
-═══════════════════════════════════════════════════════════════════════════
--->
+> Zero-CGO Go CLI and embeddable library for exporting repositories into token-optimized AI context and Repo Maps.
 
-# [PROJECT_NAME]
-
-> [TAGLINE — one sentence, max 120 characters. What does it do and for whom?]
-
-[![License](https://img.shields.io/badge/License-[LICENSE_TYPE]-blue.svg)](LICENSE)
-![Language](https://img.shields.io/badge/[PRIMARY_LANGUAGE]-[VERSION]-informational)
-![Status](https://img.shields.io/badge/status-[STATUS]-brightgreen)
-[![CI](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/actions/workflows/[WORKFLOW_FILE]/badge.svg)](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/actions/workflows/[WORKFLOW_FILE])
-[![Release](https://img.shields.io/github/v/release/[GITHUB_USERNAME]/[REPO_NAME])](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/releases)
-
-[![Stars](https://img.shields.io/github/stars/[GITHUB_USERNAME]/[REPO_NAME]?style=flat)](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/stargazers)
-[![Forks](https://img.shields.io/github/forks/[GITHUB_USERNAME]/[REPO_NAME]?style=flat)](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/network/members)
-[![Pull Requests](https://img.shields.io/github/issues-pr/[GITHUB_USERNAME]/[REPO_NAME]?label=PRs%20open)](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/pulls)
-[![Closed PRs](https://img.shields.io/github/issues-pr-closed/[GITHUB_USERNAME]/[REPO_NAME]?label=PRs%20closed)](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/pulls?q=is%3Apr+is%3Aclosed)
-[![Docker Pulls](https://img.shields.io/docker/pulls/[DOCKER_USERNAME]/[IMAGE_NAME])](https://hub.docker.com/r/[DOCKER_USERNAME]/[IMAGE_NAME])
-
-[![Total Downloads](https://img.shields.io/github/downloads/[GITHUB_USERNAME]/[REPO_NAME]/total?label=total%20downloads)](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/releases)
-[![Linux Downloads](https://img.shields.io/github/downloads/[GITHUB_USERNAME]/[REPO_NAME]/latest/[LINUX_ASSET_NAME]?label=linux%20downloads)](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/releases)
-[![macOS Downloads](https://img.shields.io/github/downloads/[GITHUB_USERNAME]/[REPO_NAME]/latest/[MACOS_ASSET_NAME]?label=macos%20downloads)](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/releases)
-[![Windows Downloads](https://img.shields.io/github/downloads/[GITHUB_USERNAME]/[REPO_NAME]/latest/[WINDOWS_ASSET_NAME]?label=windows%20downloads)](https://github.com/[GITHUB_USERNAME]/[REPO_NAME]/releases)
+![Language](https://img.shields.io/badge/Go-1.26.0-informational)
+[![CI](https://github.com/eraygdev/reta-export/actions/workflows/test.yml/badge.svg)](https://github.com/eraygdev/reta-export/actions/workflows/test.yml)
 
 ---
 
 ## Overview
 
-[OVERVIEW — 3-5 sentences. What problem does this solve? Why does it exist? What key engineering trade-offs or architectural choices make it effective?]
-
-## Screenshots
-
-### [SCREENSHOT_1_TITLE]
-
-![[SCREENSHOT_1_ALT]]([SCREENSHOT_1_PATH])
-
-### [SCREENSHOT_2_TITLE]
-
-![[SCREENSHOT_2_ALT]]([SCREENSHOT_2_PATH])
-
-## Architecture
-
-[ARCHITECTURE_SUMMARY — 2-3 sentences explaining component boundaries, data flow, or concurrency/storage model.]
-
-```text
-[Client / CLI] ──▶ [Core Service / Engine] ──▶ [Storage / External API]
-```
+`reta-export` scans software repositories, filters secrets, binaries, and build artifacts, and renders deterministic Markdown context files with multi-provider token estimates (ChatGPT `o200k`, Gemini, Claude 4.7+). It runs as a standalone CLI (`cmd/reta-export`) or as an embeddable Go package with dependency-injected host callbacks (`Deps`) for `reta`.
 
 ## Features
 
-- **[FEATURE_NAME]** — [One line: what it does and why it matters]
-- **[FEATURE_NAME]** — [One line: what it does and why it matters]
-- **[FEATURE_NAME]** — [One line: what it does and why it matters]
-- **[FEATURE_NAME]** — [One line: what it does and why it matters]
-
-## Tech Stack
-
-| Layer | Technology |
-| --- | --- |
-| Language | [LANGUAGE + VERSION] |
-| Framework | [FRAMEWORK] |
-| Database | [DATABASE] |
-| Cache | [CACHE] |
-| Container | [CONTAINER_RUNTIME] |
-| Testing | [TEST_FRAMEWORK] |
+- **Profile DSL (`.retaexport`) & Legacy `.exportignore`** — Supports `[profile]` sections, `INCLUDE`/`DETAILED`/`HIDDEN` directives, `**` globs, `!` negation, `extends` inheritance, and line-numbered diagnostics.
+- **Built-in Presets & Subcommands** — Zero-config `default`, `code`, `docs`, `test`/`tests`, and `repomap` presets via `--profile` or `export-<profile>` invocations.
+- **Zero-CGO Multi-Language Repo Map** — Extracts imports (classified as internal vs external) and symbols for Go, TS/JS, Python, Rust, and Shell, supporting `--format repomap` and `--format tiered`.
+- **Host Integration Contract** — Exposes `RunInvocationWithDeps`, `StarterTemplates`, `Scaffold`, `MigrateLegacyConfig`, `Complete`, `Diagnose`, `ExportsDir`, and `LatestExportPath`.
 
 ## Quick Start
 
 ### Prerequisites
 
-- [PREREQUISITE_1 — e.g. Go 1.26+ or Python 3.12+]
-- [PREREQUISITE_2 — e.g. Docker / GCC]
-- [PREREQUISITE_3 — e.g. reta (optional)]
+- Go 1.26.0+
 
 ### Installation
 
 ```bash
-# Clone
-git clone https://github.com/[GITHUB_USERNAME]/[REPO_NAME].git
-cd [REPO_NAME]
-
-# Environment (omit if no .env is used)
-cp .env.example .env
-# Edit .env with your values (or run: reta init-env)
-
-# Build / Install dependencies
-[INSTALL_COMMAND — e.g. make install / go build ./... / gcc main.c -o app]
-
-# Run
-[START_COMMAND — e.g. make up / ./app]
+git clone https://github.com/eraygdev/reta-export.git
+cd reta-export
+go build -o reta-export ./cmd/reta-export
 ```
-
-The service is now running at (omit for CLI / library / dataset repos):
-
-- API: <http://localhost:[PORT]>
-- Docs: <http://localhost:[PORT]/docs>
-- Database: `[DATABASE_URL]`
-
-## Configuration
-
-All configuration is managed via environment variables (see `.env.example`).
-
-| Variable | Description | Default |
-| --- | --- | --- |
-| `[VAR_NAME]` | [Description] | `[DEFAULT_OR_REQUIRED]` |
-| `[VAR_NAME]` | [Description] | `[DEFAULT_OR_REQUIRED]` |
-| `[VAR_NAME]` | [Description] | `[DEFAULT_OR_REQUIRED]` |
 
 ## Usage
-
-### API
-
-```bash
-curl -s http://localhost:[PORT]/[ENDPOINT]
-# [EXPECTED_RESPONSE]
-```
 
 ### CLI
 
 ```bash
-[CLI_COMMAND] [ARGS]
-# [EXPECTED_OUTPUT]
+# Export current project to exports/project_export.md
+./reta-export -r .
+
+# Export code only, or use built-in presets / Repo Map formats
+./reta-export export-code -r .
+./reta-export -r . --profile docs
+./reta-export -r . --format repomap
+./reta-export -r . --format tiered
 ```
 
 ### Library
 
-```[LANGUAGE]
-[MINIMAL_WORKING_EXAMPLE — 5-10 lines]
+```go
+err := retaexport.RunInvocationWithDeps("export-code-c", []string{"-r", "."}, retaexport.Deps{
+	CopyFile: func(path string) error { return copyToClipboard(path) },
+})
 ```
 
 ## Project Structure
 
 ```text
-[REPO_NAME]/
-├── [DIR_1]/                # [Description]
-├── [DIR_2]/                # [Description]
-├── [DIR_3]/                # [Description]
-├── .env.example            # Environment template
-├── Makefile                # Common tasks (run `make help`)
-└── README.md               # You are here
-```
-
-## Development
-
-Common workflow commands:
-
-```bash
-make up              # Start the stack
-make down            # Stop the stack
-make logs            # Stream logs
-make test            # Run tests
-make lint            # Lint code
-make format          # Format code
+reta-export/
+├── cmd/reta-export/        # Standalone CLI entrypoint
+├── docs/ROADMAP.md         # Feature roadmap
+├── cli.go                  # Flag parser and exit-code error wrapper
+├── dsl.go                  # .retaexport DSL parser, inheritance, and presets
+├── export.go               # Scanner, token estimator, and CLI runner
+├── fsmeta.go               # Language detection, file classification, and path helpers
+├── hooks.go                # Host hooks (Scaffold, Migrate, Complete, Diagnose)
+├── repomap.go              # Zero-CGO AST/syntax extractor and Repo Map renderer
+└── *_test.go               # Table-driven unit tests
 ```
 
 ## Testing
 
 ```bash
-[TEST_COMMAND — e.g. make test / go test ./... / pytest]
-[COVERAGE_COMMAND — e.g. make test-cov / go test -cover ./...]
+gofmt -l .
+go vet ./...
+go test -v -count=1 ./...
 ```
-
-## Deployment
-
-[DEPLOYMENT_NOTES — Docker, binary releases, cloud provider, or local compilation instructions.]
 
 ## Roadmap
 
-- [x] [COMPLETED_ITEM]
-- [x] [COMPLETED_ITEM]
-- [ ] [PLANNED_ITEM]
-- [ ] [PLANNED_ITEM]
-
-## License
-
-[LICENSE_TYPE] License — see [LICENSE](LICENSE) for details.
-
-## Contact
-
-[CONTACT_INFO — email, LinkedIn, or "Open an issue in this repository."]
+- [x] Standalone Go module, `.exportignore` engine, and multi-provider token estimator
+- [x] `.retaexport` Profile DSL, inheritance, and built-in presets (`docs`, `test`, `code`, `repomap`)
+- [x] Zero-CGO multi-language Repo Map extractor and `--format repomap|tiered` renderer
+- [x] Host integration hooks (`StarterTemplates`, `Scaffold`, `MigrateLegacyConfig`, `Complete`, `Diagnose`)
