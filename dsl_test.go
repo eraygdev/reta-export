@@ -65,6 +65,45 @@ func TestParseAndValidateRetaExport(t *testing.T) {
 			wantErr:   true,
 			errSubstr: "unknown profile [missing_base]",
 		},
+		{
+			name:      "reserved_c_via_new_directive",
+			raw:       "##NEW c\nHIDDEN .env\n",
+			wantErr:   true,
+			errSubstr: `profile name "c" is reserved`,
+		},
+		{
+			name:      "reserved_code_via_new_directive",
+			raw:       "##NEW code\nHIDDEN docs/\n",
+			wantErr:   true,
+			errSubstr: `profile name "code" is reserved`,
+		},
+		{
+			name:      "reserved_code_via_section_header",
+			raw:       "[code]\nHIDDEN docs/\n",
+			wantErr:   true,
+			errSubstr: `profile name "code" is reserved`,
+		},
+		{
+			name:      "suffix_dash_c_via_new_directive",
+			raw:       "##NEW frontend-c\nHIDDEN backend/\n",
+			wantErr:   true,
+			errSubstr: "cannot end with '-c'",
+		},
+		{
+			name:      "suffix_dash_c_via_section_header",
+			raw:       "[frontend-c]\nHIDDEN backend/\n",
+			wantErr:   true,
+			errSubstr: "cannot end with '-c'",
+		},
+		{
+			name: "valid_new_directive_syntax",
+			raw: strings.Join([]string{
+				"##NEW client-only",
+				"extends = default",
+				"HIDDEN server/",
+			}, "\n"),
+			wantErr: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -154,4 +193,24 @@ func TestSubcommandInvocationAndLegacyFallback(t *testing.T) {
 	assertNotContains(t, codeOut, "docs/note.md")
 
 	assertExitCode(t, RunInvocationWithDeps("export-c", []string{"-r", proj}, deps), 1)
+
+	var copiedPath string
+	deps.CopyFile = func(path string) error {
+		copiedPath = path
+		return nil
+	}
+	assertExitCode(t, RunInvocationWithDeps("export-c", []string{"-r", proj}, deps), 0)
+	if copiedPath != filepath.Join(proj, "exports", "project_export.md") {
+		t.Fatalf("export-c CopyFile called with %q", copiedPath)
+	}
+
+	writeTestFile(t, filepath.Join(proj, ".retaexport"), "##NEW c\nHIDDEN .env\n")
+	err := RunWithDeps([]string{"-r", proj}, deps)
+	assertExitCode(t, err, 1)
+	assertContains(t, err.Error(), "reserved")
+
+	writeTestFile(t, filepath.Join(proj, ".retaexport"), "##NEW backend-c\nHIDDEN client/\n")
+	err = RunWithDeps([]string{"-r", proj}, deps)
+	assertExitCode(t, err, 1)
+	assertContains(t, err.Error(), "-c")
 }

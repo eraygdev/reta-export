@@ -283,6 +283,7 @@ func printHelp(w io.Writer) {
 	fmt.Fprintln(w, "  -r, --root DIR        Project root directory (default: .)")
 	fmt.Fprintln(w, "  -d, --dir DIR         Output directory (default: exports)")
 	fmt.Fprintln(w, "  -o, --output FILE     Explicit output markdown path")
+	fmt.Fprintln(w, "      --stdout          Write rendered export payload only to stdout")
 	fmt.Fprintln(w, "      --max-size SIZE   Max file size to include (default: 2M)")
 	fmt.Fprintln(w, "      --include GLOB    Glob pattern to filter files (repeatable)")
 	fmt.Fprintln(w, "  -p, --profile NAME    Profile or preset (default, code, docs, test, repomap)")
@@ -969,25 +970,25 @@ func cleanExportsDir(root, targetDir string, deps Deps) error {
 	rootResolved := resolveAbs(root)
 
 	if isExportsDirName(filepath.Base(rootResolved)) {
-		return exitErr(1, "Refusing to bulk-delete: project root directory '%s' is named 'exports'.", rootResolved)
+		return exitErrKind(ExitFailure, ErrKindSafety, "Refusing to bulk-delete: project root directory '%s' is named 'exports'.", rootResolved)
 	}
 	if equalFoldOS(targetResolved, rootResolved) {
-		return exitErr(1, "Refusing to bulk-delete project root directory. Use 'make clean-export' to remove only project_export.md.")
+		return exitErrKind(ExitFailure, ErrKindSafety, "Refusing to bulk-delete project root directory. Use 'make clean-export' to remove only project_export.md.")
 	}
 	if !isExportsDirName(filepath.Base(targetResolved)) {
-		return exitErr(1, "Refusing to bulk-delete '%s': only directories named 'exports' can be bulk-cleaned.", targetResolved)
+		return exitErrKind(ExitFailure, ErrKindSafety, "Refusing to bulk-delete '%s': only directories named 'exports' can be bulk-cleaned.", targetResolved)
 	}
 	if isDangerousPath(targetResolved, deps.HomeDir) {
-		return exitErr(1, "Refusing to clean protected path: %s", targetResolved)
+		return exitErrKind(ExitFailure, ErrKindSafety, "Refusing to clean protected path: %s", targetResolved)
 	}
 	info, err := os.Stat(targetResolved)
 	if err != nil || !info.IsDir() {
-		fmt.Fprintf(deps.Stdout, "Nothing to clean (%s does not exist).\n", targetResolved)
+		fmt.Fprintf(deps.Stderr, "Nothing to clean (%s does not exist).\n", targetResolved)
 		return nil
 	}
 	children, err := os.ReadDir(targetResolved)
 	if err != nil || len(children) == 0 {
-		fmt.Fprintf(deps.Stdout, "Nothing to clean (%s is already empty).\n", targetResolved)
+		fmt.Fprintf(deps.Stderr, "Nothing to clean (%s is already empty).\n", targetResolved)
 		return nil
 	}
 
@@ -1003,19 +1004,19 @@ func cleanExportsDir(root, targetDir string, deps Deps) error {
 		detail = fmt.Sprintf("%d empty folder(s)", topDirs)
 	}
 
-	fmt.Fprintf(deps.Stdout, "About to delete %s (%s) inside: %s/\n", detail, humanSize(float64(totalBytes)), targetResolved)
-	if !deps.ConfirmYes(deps.Stdout, "Continue? [y/N] ") {
-		fmt.Fprintln(deps.Stdout, "Cancelled.")
+	fmt.Fprintf(deps.Stderr, "About to delete %s (%s) inside: %s/\n", detail, humanSize(float64(totalBytes)), targetResolved)
+	if !deps.ConfirmYes(deps.Stderr, "Continue? [y/N] ") {
+		fmt.Fprintln(deps.Stderr, "Cancelled.")
 		return nil
 	}
 
 	for _, item := range children {
 		itemPath := filepath.Join(targetResolved, item.Name())
 		if rmErr := os.RemoveAll(itemPath); rmErr != nil {
-			return wrapErr(1, rmErr, "removing %s", itemPath)
+			return wrapErrKind(ExitFailure, ErrKindIO, rmErr, "removing %s", itemPath)
 		}
 	}
-	fmt.Fprintf(deps.Stdout, "Cleaned %s (%s) from %s/.\n", detail, humanSize(float64(totalBytes)), targetResolved)
+	fmt.Fprintf(deps.Stderr, "Cleaned %s (%s) from %s/.\n", detail, humanSize(float64(totalBytes)), targetResolved)
 	return nil
 }
 
@@ -1038,10 +1039,29 @@ func decodeText(raw []byte) string {
 	return string(runes)
 }
 
-type tokenEstimate struct {
+// TokenEstimate holds estimated token counts across LLM providers.
+type TokenEstimate struct {
 	ChatGPT int64
 	Claude  int64
 	Gemini  int64
+}
+
+// ExecuteRequest carries an opaquely forwarded subcommand and raw flags.
+type ExecuteRequest struct {
+	Subcommand string
+	Args       []string
+}
+
+// ExecuteResult contains rendered export output and summary metadata.
+type ExecuteResult struct {
+	OutputPath string
+	Payload    []byte
+	TotalBytes int64
+	Included   int
+	Skipped    int
+	Summarized int
+	Tokens     TokenEstimate
+	Copied     bool
 }
 
 func isEmojiModifier(r rune) bool {
@@ -1252,9 +1272,9 @@ func scanSymbolCost(text string, idx int) (int, tokenCost) {
 	return idx, cost
 }
 
-func estimateTokens(text string) tokenEstimate {
+func estimateTokens(text string) TokenEstimate {
 	if len(text) == 0 {
-		return tokenEstimate{}
+		return TokenEstimate{}
 	}
 
 	var total tokenCost
@@ -1313,7 +1333,7 @@ func estimateTokens(text string) tokenEstimate {
 		}
 	}
 
-	return tokenEstimate{
+	return TokenEstimate{
 		ChatGPT: int64(total.gpt + 0.5),
 		Claude:  int64(total.claude + 0.5),
 		Gemini:  int64(total.gemini + 0.5),
@@ -1465,11 +1485,11 @@ type invocationConfig struct {
 	profile            string
 }
 
-func resolveInvocationCommand(cmdName string, dslCfg *RetaExportConfig) invocationConfig {
+func resolveInvocationCommand(cmdName string) invocationConfig {
 	cmd := strings.ToLower(strings.TrimSpace(cmdName))
 	cmd = strings.TrimSuffix(cmd, ".exe")
 	switch cmd {
-	case "", "export", "reta-export":
+	case "", "export", "reta", "reta-export":
 		return invocationConfig{}
 	case "export-clean":
 		return invocationConfig{shouldClean: true}
@@ -1488,10 +1508,9 @@ func resolveInvocationCommand(cmdName string, dslCfg *RetaExportConfig) invocati
 	}
 	rest := strings.TrimPrefix(cmd, "export-")
 	var copyAfter bool
-	hasExplicitProfile := dslCfg != nil && dslCfg.Profiles[rest] != nil
-	if !hasExplicitProfile && strings.HasSuffix(rest, "-c") && len(rest) > 2 {
+	if strings.HasSuffix(rest, clipboardSuffix) && len(rest) > len(clipboardSuffix) {
 		copyAfter = true
-		rest = strings.TrimSuffix(rest, "-c")
+		rest = strings.TrimSuffix(rest, clipboardSuffix)
 	}
 	if rest == "map" {
 		rest = presetRepoMap
@@ -1500,6 +1519,23 @@ func resolveInvocationCommand(cmdName string, dslCfg *RetaExportConfig) invocati
 		return invocationConfig{isCodeOnly: true, shouldCopy: copyAfter}
 	}
 	return invocationConfig{profile: rest, shouldCopy: copyAfter}
+}
+
+func normalizeExecutionRequest(req ExecuteRequest) (string, []string) {
+	cmd := strings.ToLower(strings.TrimSpace(req.Subcommand))
+	cmd = strings.TrimSuffix(cmd, ".exe")
+	args := req.Args
+	isWrapperCmd := cmd == "" || cmd == "export" || cmd == "reta" || cmd == "reta-export"
+	if isWrapperCmd && len(args) > 0 && isSubcommandArg(args[0]) {
+		return args[0], args[1:]
+	}
+	return req.Subcommand, args
+}
+
+// Execute runs an opaquely forwarded export command and returns structured output.
+func Execute(req ExecuteRequest, deps Deps) (ExecuteResult, error) {
+	cmdName, args := normalizeExecutionRequest(req)
+	return runExportWithCommand(cmdName, args, deps)
 }
 
 // Run executes the standalone export CLI.
@@ -1514,22 +1550,22 @@ func RunInvocation(cmdName string, args []string) error {
 
 // RunInvocationWithDeps executes a named export subcommand using injected dependencies.
 func RunInvocationWithDeps(cmdName string, args []string, deps Deps) error {
-	return runExportWithCommand(cmdName, args, deps)
+	_, err := Execute(ExecuteRequest{Subcommand: cmdName, Args: args}, deps)
+	return err
 }
 
 // RunWithDeps exports project files using injected dependencies.
 func RunWithDeps(args []string, deps Deps) error {
-	if len(args) > 0 && isSubcommandArg(args[0]) {
-		return runExportWithCommand(args[0], args[1:], deps)
-	}
-	return runExportWithCommand("", args, deps)
+	_, err := Execute(ExecuteRequest{Args: args}, deps)
+	return err
 }
 
-func runExportWithCommand(cmdName string, args []string, deps Deps) error {
+func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResult, error) {
 	deps = normalizeDeps(deps)
 
 	parser := newFlagParser()
 	var showHelp bool
+	var toStdout bool
 	var shouldClean bool
 	var shouldCleanExports bool
 	var shouldCopy bool
@@ -1544,6 +1580,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 	warnMBStr := defaultWarnMB
 
 	parser.Bool(&showHelp, "help", "h")
+	parser.Bool(&toStdout, "stdout", "")
 	parser.Bool(&shouldClean, "clean", "")
 	parser.Bool(&shouldCleanExports, "clean-exports", "")
 	parser.Bool(&shouldCopy, "copy", "c")
@@ -1559,23 +1596,23 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 
 	pos, err := parser.Parse(args)
 	if err != nil {
-		return err
+		return ExecuteResult{}, err
 	}
 	if showHelp {
 		printHelp(deps.Stdout)
-		return nil
+		return ExecuteResult{}, nil
 	}
 	if len(pos) > 0 {
-		return exitErr(2, "unexpected argument: %s", pos[0])
+		return ExecuteResult{}, exitErrKind(ExitUsage, ErrKindUsage, "unexpected argument: %s", pos[0])
 	}
 
 	if formatArg != "" && !isValidExportFormat(formatArg) {
-		return exitErr(2, "invalid --format value %q (expected full, repomap, or tiered)", formatArg)
+		return ExecuteResult{}, exitErrKind(ExitUsage, ErrKindUsage, "invalid --format value %q (expected full, repomap, or tiered)", formatArg)
 	}
 
 	warnMB, err := strconv.ParseFloat(warnMBStr, 64)
 	if err != nil || math.IsNaN(warnMB) || math.IsInf(warnMB, 0) || warnMB < 0 {
-		return exitErr(2, "invalid --warn-mb value: %s", warnMBStr)
+		return ExecuteResult{}, exitErrKind(ExitUsage, ErrKindUsage, "invalid --warn-mb value: %s", warnMBStr)
 	}
 
 	root := resolveAbs(rootArg)
@@ -1585,27 +1622,22 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 	}
 	maxSize, err := parseSize(maxSizeStr)
 	if err != nil {
-		return exitErr(2, "invalid --max-size '%s': %v", maxSizeStr, err)
+		return ExecuteResult{}, exitErrKind(ExitUsage, ErrKindUsage, "invalid --max-size '%s': %v", maxSizeStr, err)
 	}
 
 	if isDangerousPath(root, deps.HomeDir) {
-		return exitErr(1, "Refusing to scan protected path: %s", root)
+		return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindSafety, "Refusing to scan protected path: %s", root)
 	}
 	if _, err := os.Stat(root); err != nil {
-		return exitErr(1, "Root not found: %s", root)
+		return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindIO, "Root not found: %s", root)
 	}
 	if deps.RequireSignature != nil {
 		if err := deps.RequireSignature(root); err != nil {
-			return exitErr(1, "%s", err.Error())
+			return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindSafety, "%s", err.Error())
 		}
 	}
 
-	dslCfg, parseIssues, hasDSL, err := loadRetaExport(root)
-	if err != nil {
-		return wrapErr(1, err, "loading %s from %s", RetaExportFileName, root)
-	}
-
-	inv := resolveInvocationCommand(cmdName, dslCfg)
+	inv := resolveInvocationCommand(cmdName)
 	if inv.shouldClean {
 		shouldClean = true
 	}
@@ -1623,21 +1655,25 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 	}
 
 	if shouldCleanExports {
-		return cleanExportsDir(root, filepath.Dir(output), deps)
+		return ExecuteResult{}, cleanExportsDir(root, filepath.Dir(output), deps)
+	}
+
+	dslCfg, parseIssues, hasDSL, err := loadRetaExport(root)
+	if err != nil {
+		return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindConfig, err, "loading %s from %s", RetaExportFileName, root)
+	}
+	if hasDSL {
+		if errs := filterDSLErrors(parseIssues); len(errs) > 0 {
+			return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindConfig, "invalid %s: %s", RetaExportFileName, formatDSLIssues(errs))
+		}
 	}
 
 	if shouldClean {
 		if info, statErr := os.Stat(output); statErr == nil && info.Mode().IsRegular() {
 			if rmErr := os.Remove(output); rmErr != nil {
-				return wrapErr(1, rmErr, "removing %s", output)
+				return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindIO, rmErr, "removing %s", output)
 			}
-			fmt.Fprintf(deps.Stdout, "Removed old export: %s\n", output)
-		}
-	}
-
-	if hasDSL {
-		if errs := filterDSLErrors(parseIssues); len(errs) > 0 {
-			return exitErr(1, "invalid %s: %s", RetaExportFileName, formatDSLIssues(errs))
+			fmt.Fprintf(deps.Stderr, "Removed old export: %s\n", output)
 		}
 	}
 
@@ -1657,13 +1693,13 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 
 	if hasDSL {
 		lookupProfile := targetProfile
-		if isCodeOnly && profileArg == "" && dslCfg.Profiles[presetCode] == nil {
+		if isCodeOnly && profileArg == "" {
 			lookupProfile = presetDefault
 		}
 		var resolveIssues []DSLIssue
 		resolved, resolveIssues = ResolveProfile(dslCfg, lookupProfile)
 		if errs := filterDSLErrors(resolveIssues); len(errs) > 0 {
-			return exitErr(1, "profile [%s] error: %s", lookupProfile, formatDSLIssues(errs))
+			return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindConfig, "profile [%s] error: %s", lookupProfile, formatDSLIssues(errs))
 		}
 		activePresetMode = resolved.PresetMode
 		if activePresetMode == presetCode {
@@ -1674,7 +1710,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 			var resolveIssues []DSLIssue
 			resolved, resolveIssues = ResolveProfile(nil, targetProfile)
 			if errs := filterDSLErrors(resolveIssues); len(errs) > 0 {
-				return exitErr(1, "profile [%s] error: %s", targetProfile, formatDSLIssues(errs))
+				return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindConfig, "profile [%s] error: %s", targetProfile, formatDSLIssues(errs))
 			}
 			activePresetMode = resolved.PresetMode
 			if activePresetMode == presetCode {
@@ -1683,7 +1719,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 		}
 		exportignore, err = loadExportignore(root)
 		if err != nil {
-			return wrapErr(1, err, "loading .exportignore from %s", root)
+			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindConfig, err, "loading .exportignore from %s", root)
 		}
 	}
 
@@ -1696,19 +1732,21 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 		}
 	}
 
-	fmt.Fprintf(deps.Stdout, "Scanning: %s\n", root)
-	fmt.Fprintf(deps.Stdout, "Output:   %s\n", output)
-	fmt.Fprintf(deps.Stdout, "Max size: %s\n", humanSize(float64(maxSize)))
+	fmt.Fprintf(deps.Stderr, "Scanning: %s\n", root)
+	if !toStdout || outputArg != "" || shouldCopy {
+		fmt.Fprintf(deps.Stderr, "Output:   %s\n", output)
+	}
+	fmt.Fprintf(deps.Stderr, "Max size: %s\n", humanSize(float64(maxSize)))
 	if hasDSL {
-		fmt.Fprintf(deps.Stdout, "Profile:  %s (format: %s, source: %s)\n", resolved.Name, activeFormat, RetaExportFileName)
+		fmt.Fprintf(deps.Stderr, "Profile:  %s (format: %s, source: %s)\n", resolved.Name, activeFormat, RetaExportFileName)
 	} else {
 		ruleCount := len(exportignore.Detailed) + len(exportignore.Hidden) + len(exportignore.Include)
 		if ruleCount > 0 {
-			fmt.Fprintf(deps.Stdout, "Ignore:   %d rules from .exportignore (%d detailed, %d hidden, %d include)\n",
+			fmt.Fprintf(deps.Stderr, "Ignore:   %d rules from .exportignore (%d detailed, %d hidden, %d include)\n",
 				ruleCount, len(exportignore.Detailed), len(exportignore.Hidden), len(exportignore.Include))
 		}
 	}
-	fmt.Fprintln(deps.Stdout)
+	fmt.Fprintln(deps.Stderr)
 
 	files, skipped, summaries := scanProject(scanConfig{
 		root:         root,
@@ -1721,20 +1759,16 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 		presetMode:   activePresetMode,
 	})
 	if len(files) == 0 {
-		return exitErr(1, "No matching files.")
+		return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindEmpty, "No matching files.")
 	}
 
-	fmt.Fprintf(deps.Stdout, "Found %d files (%d skipped, %d dirs summarized). Writing...\n\n", len(files), len(skipped), len(summaries))
-	valid, oversized := collectValidFiles(deps.Stdout, root, files, maxSize)
+	fmt.Fprintf(deps.Stderr, "Found %d files (%d skipped, %d dirs summarized). Writing...\n\n", len(files), len(skipped), len(summaries))
+	valid, oversized := collectValidFiles(deps.Stderr, root, files, maxSize)
 	if len(oversized) > 0 {
 		skipped = append(skipped, oversized...)
 		sort.Slice(skipped, func(i, j int) bool {
 			return lessFold(skipped[i].Path, skipped[j].Path)
 		})
-	}
-
-	if err := os.MkdirAll(filepath.Dir(output), defaultDirPerm); err != nil {
-		return wrapErr(1, err, "creating output dir")
 	}
 
 	renderIn := exportRenderInput{
@@ -1755,31 +1789,55 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) error {
 		rendered, totalBytes = renderExportMarkdown(renderIn)
 	}
 
-	if err := os.WriteFile(output, rendered, defaultFilePerm); err != nil {
-		return wrapErr(1, err, "writing %s", output)
+	writtenPath := ""
+	if !toStdout || outputArg != "" || shouldCopy {
+		if err := os.MkdirAll(filepath.Dir(output), defaultDirPerm); err != nil {
+			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindIO, err, "creating output dir")
+		}
+		if err := os.WriteFile(output, rendered, defaultFilePerm); err != nil {
+			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindIO, err, "writing %s", output)
+		}
+		writtenPath = output
+	}
+
+	if toStdout {
+		if _, writeErr := deps.Stdout.Write(rendered); writeErr != nil {
+			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindIO, writeErr, "writing export payload to stdout")
+		}
 	}
 
 	if shouldCopy {
 		if deps.CopyFile == nil {
-			return exitErr(1, "clipboard copy callback is not configured")
+			return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindClipboard, "clipboard copy callback is not configured")
 		}
-		if copyErr := deps.CopyFile(output); copyErr != nil {
-			return wrapErr(1, copyErr, "copying export to clipboard")
+		if copyErr := deps.CopyFile(writtenPath); copyErr != nil {
+			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindClipboard, copyErr, "copying export to clipboard")
 		}
 	}
 
 	sizeMB := float64(totalBytes) / bytesPerMB
 	est := estimateTokens(unsafe.String(unsafe.SliceData(rendered), len(rendered)))
-	fmt.Fprintln(deps.Stdout, "\nDone.")
-	fmt.Fprintf(deps.Stdout, "Files:  %d included, %d skipped, %d dirs summarized, Total: %s\n",
+	fmt.Fprintln(deps.Stderr, "\nDone.")
+	fmt.Fprintf(deps.Stderr, "Files:  %d included, %d skipped, %d dirs summarized, Total: %s\n",
 		len(valid), len(skipped), len(summaries), humanSize(float64(totalBytes)))
-	fmt.Fprintf(deps.Stdout, "Tokens: ~%s ChatGPT (o200k) | ~%s Gemini | ~%s Claude 4.7+ (est.)\n",
+	fmt.Fprintf(deps.Stderr, "Tokens: ~%s ChatGPT (o200k) | ~%s Gemini | ~%s Claude 4.7+ (est.)\n",
 		formatCommas(est.ChatGPT), formatCommas(est.Gemini), formatCommas(est.Claude))
-	fmt.Fprintf(deps.Stdout, "Output: %s\n", output)
+	if writtenPath != "" {
+		fmt.Fprintf(deps.Stderr, "Output: %s\n", writtenPath)
+	}
 
 	if sizeMB > warnMB {
-		fmt.Fprintf(deps.Stdout, "\nWarning: %.2f MB exceeds %.1f MB threshold.\n", sizeMB, warnMB)
-		fmt.Fprintln(deps.Stdout, "Add .retaexport / .exportignore rules or narrow with --include.")
+		fmt.Fprintf(deps.Stderr, "\nWarning: %.2f MB exceeds %.1f MB threshold.\n", sizeMB, warnMB)
+		fmt.Fprintln(deps.Stderr, "Add .retaexport / .exportignore rules or narrow with --include.")
 	}
-	return nil
+	return ExecuteResult{
+		OutputPath: writtenPath,
+		Payload:    rendered,
+		TotalBytes: totalBytes,
+		Included:   len(valid),
+		Skipped:    len(skipped),
+		Summarized: len(summaries),
+		Tokens:     est,
+		Copied:     shouldCopy,
+	}, nil
 }

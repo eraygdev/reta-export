@@ -89,12 +89,19 @@ func feedStdin(t *testing.T, input string) {
 
 func testDeps(t *testing.T) (Deps, *bytes.Buffer) {
 	t.Helper()
+	deps, out, _ := testDepsStreams(t)
+	return deps, out
+}
+
+func testDepsStreams(t *testing.T) (Deps, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
 	var out bytes.Buffer
+	var errOut bytes.Buffer
 	return Deps{
 		Stdout:  &out,
-		Stderr:  io.Discard,
+		Stderr:  &errOut,
 		HomeDir: os.UserHomeDir,
-	}, &out
+	}, &out, &errOut
 }
 
 func requireMarkerSignature(dir string) error {
@@ -448,7 +455,7 @@ func TestEstimateTokensCodeAndProse(t *testing.T) {
 		t.Fatalf("unexpected model token counts for code: %+v", est)
 	}
 
-	var sink tokenEstimate
+	var sink TokenEstimate
 	allocs := testing.AllocsPerRun(100, func() {
 		sink = estimateTokens(code)
 	})
@@ -548,7 +555,7 @@ func TestExporterEdgeCases(t *testing.T) {
 		t.Fatal("unclosed bracket in compileGlob should match literal '['")
 	}
 
-	if est := estimateTokens(""); est != (tokenEstimate{}) {
+	if est := estimateTokens(""); est != (TokenEstimate{}) {
 		t.Fatalf("estimateTokens(\"\") = %+v, want zero", est)
 	}
 	for _, sample := range []string{"日本語テスト", "Привет мир", "__init__", "a    b\n\n\nc"} {
@@ -567,9 +574,25 @@ func TestExporterEdgeCases(t *testing.T) {
 	writeTestFile(t, filepath.Join(proj, ".hidden", "secret.py"), "x = 1\n")
 	writeTestFile(t, filepath.Join(proj, "xbuild", "artifact.txt"), "stale build\n")
 
-	deps, runOut := testDeps(t)
+	deps, runOut, runErr := testDepsStreams(t)
 	assertExitCode(t, RunWithDeps([]string{"-r", proj, "--warn-mb", "0.000001"}, deps), 0)
-	assertContains(t, runOut.String(), "exceeds")
+	if runOut.Len() != 0 {
+		t.Fatalf("expected empty stdout in file mode, got %q", runOut.String())
+	}
+	assertContains(t, runErr.String(), "exceeds")
+
+	stdoutDeps, stdOut, stdErr := testDepsStreams(t)
+	res, execErr := Execute(ExecuteRequest{
+		Subcommand: "export",
+		Args:       []string{"-r", proj, "--stdout"},
+	}, stdoutDeps)
+	assertExitCode(t, execErr, 0)
+	assertContains(t, stdOut.String(), "# Project Export")
+	assertNotContains(t, stdOut.String(), "Scanning:")
+	assertContains(t, stdErr.String(), "Scanning:")
+	if string(res.Payload) != stdOut.String() {
+		t.Fatalf("ExecuteResult.Payload does not match stdout payload")
+	}
 
 	exported := readTestFile(t, filepath.Join(proj, "exports", "project_export.md"))
 	assertContains(t, exported, ".github/workflows/ci.yml")
@@ -583,12 +606,15 @@ func TestExporterEdgeCases(t *testing.T) {
 	if rmErr := os.Remove(filepath.Join(proj, "exports", "project_export.md")); rmErr != nil {
 		t.Fatal(rmErr)
 	}
-	cleanDeps, cleanOut := testDeps(t)
+	cleanDeps, cleanOut, cleanErrOut := testDepsStreams(t)
 	cleanDeps.ConfirmYes = func(io.Writer, string) bool { return true }
 	if cleanErr := cleanExportsDir(proj, filepath.Join(proj, "exports"), cleanDeps); cleanErr != nil {
 		t.Fatalf("cleanExportsDir(empty-sub) failed: %v", cleanErr)
 	}
-	assertContains(t, cleanOut.String(), "empty folder(s)")
+	if cleanOut.Len() != 0 {
+		t.Fatalf("expected empty stdout during cleanExportsDir, got %q", cleanOut.String())
+	}
+	assertContains(t, cleanErrOut.String(), "empty folder(s)")
 	if _, err := os.Stat(emptySub); !os.IsNotExist(err) {
 		t.Fatalf("expected %s to be deleted", emptySub)
 	}

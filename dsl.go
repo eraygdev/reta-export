@@ -13,6 +13,9 @@ const (
 	// RetaExportFileName is the profile DSL filename.
 	RetaExportFileName = ".retaexport"
 
+	newProfileDirective = "##NEW"
+	clipboardSuffix     = "-c"
+
 	formatFull    = "full"
 	formatRepoMap = "repomap"
 	formatTiered  = "tiered"
@@ -27,6 +30,19 @@ const (
 	severityError = "error"
 	severityWarn  = "warn"
 )
+
+var reservedProfileNames = map[string]bool{
+	"c":             true,
+	"code":          true,
+	"clean":         true,
+	"clean-exports": true,
+	"map":           true,
+}
+
+// IsReservedProfileName reports whether name is reserved by built-in commands.
+func IsReservedProfileName(name string) bool {
+	return reservedProfileNames[strings.ToLower(strings.TrimSpace(name))]
+}
 
 // DSLIssue describes a line-numbered .retaexport validation issue.
 type DSLIssue struct {
@@ -390,6 +406,40 @@ func parseDSLRuleToken(rawArg string, lineNum int) (DSLRule, *DSLIssue) {
 	}, nil
 }
 
+func isNewProfileDirective(line string) bool {
+	if len(line) < len(newProfileDirective) {
+		return false
+	}
+	if !strings.EqualFold(line[:len(newProfileDirective)], newProfileDirective) {
+		return false
+	}
+	if len(line) == len(newProfileDirective) {
+		return true
+	}
+	next := line[len(newProfileDirective)]
+	return next == ' ' || next == '\t'
+}
+
+func parseProfileHeader(line string) (rawName string, isHeader bool, errMsg string) {
+	if strings.HasPrefix(line, "[") {
+		if !strings.HasSuffix(line, "]") {
+			return "", true, "unclosed profile header"
+		}
+		return strings.TrimSpace(line[1 : len(line)-1]), true, ""
+	}
+	if isNewProfileDirective(line) {
+		rest := strings.TrimSpace(line[len(newProfileDirective):])
+		if rest == "" {
+			return "", true, "missing profile name after ##NEW"
+		}
+		if strings.ContainsAny(rest, " \t") {
+			return "", true, fmt.Sprintf("invalid profile name %q", rest)
+		}
+		return rest, true, ""
+	}
+	return "", false, ""
+}
+
 // ParseRetaExport parses and validates a .retaexport DSL file.
 func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 	cfg := &RetaExportConfig{
@@ -401,17 +451,22 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 	for idx, rawLine := range strings.Split(normalizeText(raw), "\n") {
 		lineNum := idx + 1
 		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			if !strings.HasSuffix(line, "]") {
-				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "unclosed profile header"})
+		if rawName, isHeader, errMsg := parseProfileHeader(line); isHeader {
+			if errMsg != "" {
+				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: errMsg})
 				continue
 			}
-			name := strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			name := strings.ToLower(rawName)
 			if !isValidProfileName(name) {
 				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("invalid profile name %q", name)})
+				continue
+			}
+			if IsReservedProfileName(name) {
+				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("profile name %q is reserved and cannot be used in %s", name, RetaExportFileName)})
+				continue
+			}
+			if strings.HasSuffix(name, clipboardSuffix) {
+				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: fmt.Sprintf("profile name %q cannot end with '%s' (reserved for clipboard suffix)", name, clipboardSuffix)})
 				continue
 			}
 			if existing, ok := cfg.Profiles[name]; ok {
@@ -423,6 +478,9 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 			cfg.Profiles[name] = prof
 			cfg.Order = append(cfg.Order, name)
 			current = prof
+			continue
+		}
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}
 
@@ -680,7 +738,8 @@ func AvailableProfiles(cfg *RetaExportConfig) []string {
 func ConvertExportIgnoreToRetaExport(raw string) string {
 	rules := parseExportIgnore(raw)
 	var b strings.Builder
-	b.WriteString("# .retaexport — migrated from .exportignore\n\n")
+	b.WriteString("# .retaexport — migrated from .exportignore\n")
+	fmt.Fprintf(&b, "%s%d\n\n", schemaVersionHeaderPrefix, CurrentConfigSchemaVersion)
 	b.WriteString("[default]\n")
 	for _, pat := range rules.Hidden {
 		fmt.Fprintf(&b, "HIDDEN %s\n", pat)

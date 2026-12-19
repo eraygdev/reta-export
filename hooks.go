@@ -1,11 +1,15 @@
 package retaexport
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -15,6 +19,27 @@ const (
 	DiagnosticWarn = "warn"
 	// DiagnosticError indicates a failing diagnostic check.
 	DiagnosticError = "error"
+	// DiagnosticSkipped indicates a skipped optional or timed-out check.
+	DiagnosticSkipped = "skipped"
+
+	// CurrentConfigSchemaVersion is the latest .retaexport template/migration version.
+	CurrentConfigSchemaVersion = 2
+
+	schemaVersionHeaderPrefix = "# reta-export-schema: v"
+
+	patchCreate  = "create"
+	patchUpdate  = "update"
+	patchMigrate = "migrate"
+
+	defaultCompletionTimeout = 250 * time.Millisecond
+	defaultDiagnoseTimeout   = 2 * time.Second
+
+	// CompletionDirectiveCandidates indicates matching completions were found.
+	CompletionDirectiveCandidates CompletionDirective = "candidates"
+	// CompletionDirectiveNoMatches indicates no completions match and file fallback should not run.
+	CompletionDirectiveNoMatches CompletionDirective = "no_matches"
+	// CompletionDirectiveFallbackFiles indicates the shell should fall back to file completion.
+	CompletionDirectiveFallbackFiles CompletionDirective = "fallback_files"
 
 	defaultExportIgnoreTemplate = `# .exportignore — rules for ` + "`make export`" + ` (` + "`reta export`" + `).
 #
@@ -45,6 +70,7 @@ Thumbs.db
 `
 
 	defaultRetaExportTemplate = `# .retaexport — profile-based export configuration for ` + "`reta export`" + `.
+# reta-export-schema: v2
 #
 # Built-in presets (available even without sections below):
 #   default, code, docs, test, tests, repomap
@@ -60,7 +86,7 @@ Thumbs.db
 HIDDEN .env
 HIDDEN .env.local
 HIDDEN .DS_Store
-Thumbs.db
+HIDDEN Thumbs.db
 # DETAILED data/
 # DETAILED logs/
 # INCLUDE *.godot
@@ -73,47 +99,106 @@ extends = test
 `
 )
 
-var cliCompletionFlags = []string{
-	"-c", "--copy",
-	"-d", "--dir",
-	"-h", "--help",
-	"-o", "--output",
-	"-p", "--profile",
-	"-r", "--root",
-	"--clean",
-	"--clean-exports",
-	"--code",
-	"--format",
-	"--include",
-	"--max-size",
-	"--warn-mb",
+var (
+	ansiEscapeRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+	cliCompletionFlags = []string{
+		"-c", "--copy",
+		"-d", "--dir",
+		"-h", "--help",
+		"-o", "--output",
+		"-p", "--profile",
+		"-r", "--root",
+		"--clean",
+		"--clean-exports",
+		"--code",
+		"--format",
+		"--include",
+		"--max-size",
+		"--stdout",
+		"--warn-mb",
+	}
+
+	cliCompletionFormats = []string{
+		formatFull,
+		formatRepoMap,
+		formatTiered,
+	}
+
+	hygieneIgnorePatterns = []string{
+		".env",
+		".env.local",
+		".env.*.local",
+		".env.production",
+		".env.staging",
+		"exports/",
+		"project_export.md",
+		"project_export.txt",
+	}
+)
+
+// CompletionDirective signals how the host shell handles completion results.
+type CompletionDirective string
+
+// VirtualFileSpec describes a generated or updated file without writing to disk.
+type VirtualFileSpec struct {
+	RelPath string
+	Content []byte
+	Mode    os.FileMode
+	Action  string
 }
 
-var cliCompletionFormats = []string{
-	formatFull,
-	formatRepoMap,
-	formatTiered,
+// PatchOp describes a versioned virtual configuration patch.
+type PatchOp struct {
+	RelPath string
+	Kind    string
+	Version int
+	Summary string
+	Content []byte
 }
 
-// ScaffoldResult reports the outcome for a single scaffolded template file.
-type ScaffoldResult struct {
-	Path   string
-	Action string
+// ScaffoldOptions configures pure virtual scaffolding and updates.
+type ScaffoldOptions struct {
+	Root          string
+	Update        bool
+	TargetVersion int
+	ExistingFiles map[string][]byte
 }
 
-// CompletionRequest describes the context for dynamic shell/CLI completion.
-type CompletionRequest struct {
+// ScaffoldPlan holds virtual file specs, patch ops, and hygiene ignore patterns.
+type ScaffoldPlan struct {
+	SchemaVersion     int
+	Files             []VirtualFileSpec
+	Patches           []PatchOp
+	GitIgnorePatterns []string
+}
+
+// MigrateOptions configures pure virtual legacy-to-.retaexport migration.
+type MigrateOptions struct {
+	Root          string
+	LegacyContent []byte
+	TargetVersion int
+}
+
+// CompletionOptions configures timeout and project root for dynamic completion.
+type CompletionOptions struct {
 	Root    string
-	CmdName string
-	Args    []string
-	Prefix  string
+	Timeout time.Duration
+}
+
+// CompletionResult holds sanitized completion candidates and a shell directive.
+type CompletionResult struct {
+	Candidates []string
+	Directive  CompletionDirective
 }
 
 // DoctorContext configures host diagnostics for reta-export.
 type DoctorContext struct {
-	Root      string
-	ExportDir string
-	HomeDir   func() (string, error)
+	Root           string
+	ExportDir      string
+	HomeDir        func() (string, error)
+	Timeout        time.Duration
+	ClipboardCheck func(context.Context) error
 }
 
 // Diagnostic reports a single health check outcome.
@@ -173,7 +258,7 @@ func LatestExportPath(root, exportDir string) string {
 	return defaultOut
 }
 
-// StarterTemplates returns built-in starter template contents keyed by relative filename.
+// StarterTemplates returns built-in starter template contents keyed by relative path.
 func StarterTemplates() map[string][]byte {
 	return map[string][]byte{
 		".exportignore": []byte(defaultExportIgnoreTemplate),
@@ -181,51 +266,241 @@ func StarterTemplates() map[string][]byte {
 	}
 }
 
-// Scaffold initializes or updates starter export config templates in dir.
-func Scaffold(dir string, isUpdate, isDryRun bool) ([]ScaffoldResult, error) {
-	if strings.TrimSpace(dir) == "" {
-		return nil, fmt.Errorf("scaffold target directory cannot be empty")
-	}
-	absDir := resolveAbs(dir)
-	var results []ScaffoldResult
+// HygieneIgnorePatterns returns secret and export ignore rules for .gitignore.
+func HygieneIgnorePatterns() []string {
+	out := make([]string, len(hygieneIgnorePatterns))
+	copy(out, hygieneIgnorePatterns)
+	return out
+}
 
-	retaExportPath := filepath.Join(absDir, RetaExportFileName)
-	if _, err := os.Stat(retaExportPath); os.IsNotExist(err) {
-		action := "created"
-		if isDryRun {
-			action = "would_create"
-		} else {
-			if mkErr := os.MkdirAll(absDir, defaultDirPerm); mkErr != nil {
-				return nil, fmt.Errorf("creating directory %s: %w", absDir, mkErr)
-			}
-			if wrErr := os.WriteFile(retaExportPath, []byte(defaultRetaExportTemplate), defaultFilePerm); wrErr != nil {
-				return nil, fmt.Errorf("writing %s: %w", retaExportPath, wrErr)
+func readVirtualOrDisk(opts ScaffoldOptions, relPath string) ([]byte, bool, error) {
+	if opts.ExistingFiles != nil {
+		if raw, ok := opts.ExistingFiles[relPath]; ok {
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			return cp, true, nil
+		}
+		if strings.TrimSpace(opts.Root) == "" {
+			return nil, false, nil
+		}
+	}
+	if strings.TrimSpace(opts.Root) == "" {
+		return nil, false, nil
+	}
+	full := filepath.Join(resolveAbs(opts.Root), relPath)
+	raw, err := os.ReadFile(full)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("reading %s: %w", full, err)
+	}
+	return raw, true, nil
+}
+
+func detectRetaExportVersion(raw string) int {
+	for _, rawLine := range strings.Split(normalizeText(raw), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, schemaVersionHeaderPrefix) {
+			verStr := strings.TrimSpace(strings.TrimPrefix(line, schemaVersionHeaderPrefix))
+			if v, err := strconv.Atoi(verStr); err == nil && v > 0 {
+				return v
 			}
 		}
-		results = append(results, ScaffoldResult{Path: retaExportPath, Action: action})
-	} else if err == nil {
-		results = append(results, ScaffoldResult{Path: retaExportPath, Action: "unchanged"})
-	} else {
-		return nil, fmt.Errorf("checking %s: %w", retaExportPath, err)
+	}
+	return 1
+}
+
+func upgradeRetaExportToVersion(raw string, targetVer int) (string, bool) {
+	normalized := normalizeText(raw)
+	curVer := detectRetaExportVersion(normalized)
+	if curVer >= targetVer {
+		return normalized, false
 	}
 
-	legacyPath := filepath.Join(absDir, ".exportignore")
-	if raw, err := os.ReadFile(legacyPath); err == nil && isUpdate {
-		updated, changed := EnsureExportIgnoreSections(string(raw))
+	updated := normalized
+	if curVer < 2 && targetVer >= 2 {
+		headerLine := fmt.Sprintf("%s%d", schemaVersionHeaderPrefix, 2)
+		if !strings.Contains(updated, schemaVersionHeaderPrefix) {
+			trimmed := strings.TrimLeft(updated, "\n")
+			if trimmed == "" {
+				updated = headerLine + "\n"
+			} else {
+				updated = headerLine + "\n\n" + trimmed
+			}
+		}
+		if !strings.Contains(updated, "[default]") {
+			updated = strings.TrimRight(updated, "\n") + "\n\n[default]\nHIDDEN .env\nHIDDEN .env.local\n"
+		} else {
+			if !strings.Contains(updated, "HIDDEN .env\n") && !strings.HasSuffix(strings.TrimSpace(updated), "HIDDEN .env") {
+				updated = strings.Replace(updated, "[default]\n", "[default]\nHIDDEN .env\n", 1)
+			}
+			if !strings.Contains(updated, "HIDDEN .env.local") {
+				updated = strings.Replace(updated, "[default]\n", "[default]\nHIDDEN .env.local\n", 1)
+			}
+		}
+	}
+	return updated, updated != normalized
+}
+
+// Scaffold plans starter templates and versioned updates without writing to disk.
+func Scaffold(opts ScaffoldOptions) (ScaffoldPlan, error) {
+	targetVer := opts.TargetVersion
+	if targetVer <= 0 {
+		targetVer = CurrentConfigSchemaVersion
+	}
+	plan := ScaffoldPlan{
+		SchemaVersion:     targetVer,
+		GitIgnorePatterns: HygieneIgnorePatterns(),
+	}
+
+	dslRaw, hasDSL, err := readVirtualOrDisk(opts, RetaExportFileName)
+	if err != nil {
+		return ScaffoldPlan{}, err
+	}
+	legacyRaw, hasLegacy, err := readVirtualOrDisk(opts, ".exportignore")
+	if err != nil {
+		return ScaffoldPlan{}, err
+	}
+
+	if !hasDSL {
+		if opts.Update && hasLegacy {
+			migrated := []byte(ConvertExportIgnoreToRetaExport(string(legacyRaw)))
+			plan.Files = append(plan.Files, VirtualFileSpec{
+				RelPath: RetaExportFileName,
+				Content: migrated,
+				Mode:    defaultFilePerm,
+				Action:  patchCreate,
+			})
+			plan.Patches = append(plan.Patches, PatchOp{
+				RelPath: RetaExportFileName,
+				Kind:    patchMigrate,
+				Version: targetVer,
+				Summary: "migrate .exportignore to .retaexport",
+				Content: migrated,
+			})
+		} else {
+			content := []byte(defaultRetaExportTemplate)
+			plan.Files = append(plan.Files, VirtualFileSpec{
+				RelPath: RetaExportFileName,
+				Content: content,
+				Mode:    defaultFilePerm,
+				Action:  patchCreate,
+			})
+			plan.Patches = append(plan.Patches, PatchOp{
+				RelPath: RetaExportFileName,
+				Kind:    patchCreate,
+				Version: targetVer,
+				Summary: "create starter .retaexport template",
+				Content: content,
+			})
+		}
+	} else if opts.Update {
+		upgraded, changed := upgradeRetaExportToVersion(string(dslRaw), targetVer)
 		if changed {
-			action := "updated"
-			if isDryRun {
-				action = "would_update"
-			} else if wrErr := os.WriteFile(legacyPath, []byte(updated), defaultFilePerm); wrErr != nil {
-				return nil, fmt.Errorf("updating %s: %w", legacyPath, wrErr)
-			}
-			results = append(results, ScaffoldResult{Path: legacyPath, Action: action})
+			content := []byte(upgraded)
+			plan.Files = append(plan.Files, VirtualFileSpec{
+				RelPath: RetaExportFileName,
+				Content: content,
+				Mode:    defaultFilePerm,
+				Action:  patchUpdate,
+			})
+			plan.Patches = append(plan.Patches, PatchOp{
+				RelPath: RetaExportFileName,
+				Kind:    patchUpdate,
+				Version: targetVer,
+				Summary: fmt.Sprintf("upgrade .retaexport to schema v%d", targetVer),
+				Content: content,
+			})
 		} else {
-			results = append(results, ScaffoldResult{Path: legacyPath, Action: "unchanged"})
+			plan.Files = append(plan.Files, VirtualFileSpec{
+				RelPath: RetaExportFileName,
+				Content: dslRaw,
+				Mode:    defaultFilePerm,
+				Action:  "unchanged",
+			})
+		}
+	} else {
+		plan.Files = append(plan.Files, VirtualFileSpec{
+			RelPath: RetaExportFileName,
+			Content: dslRaw,
+			Mode:    defaultFilePerm,
+			Action:  "unchanged",
+		})
+	}
+
+	if hasLegacy && opts.Update {
+		updated, changed := EnsureExportIgnoreSections(string(legacyRaw))
+		if changed {
+			content := []byte(updated)
+			plan.Files = append(plan.Files, VirtualFileSpec{
+				RelPath: ".exportignore",
+				Content: content,
+				Mode:    defaultFilePerm,
+				Action:  patchUpdate,
+			})
+			plan.Patches = append(plan.Patches, PatchOp{
+				RelPath: ".exportignore",
+				Kind:    patchUpdate,
+				Version: targetVer,
+				Summary: "ensure standard .exportignore sections",
+				Content: content,
+			})
+		} else {
+			plan.Files = append(plan.Files, VirtualFileSpec{
+				RelPath: ".exportignore",
+				Content: legacyRaw,
+				Mode:    defaultFilePerm,
+				Action:  "unchanged",
+			})
 		}
 	}
 
-	return results, nil
+	return plan, nil
+}
+
+// Migrate converts legacy .exportignore config into virtual .retaexport specs.
+func Migrate(opts MigrateOptions) (ScaffoldPlan, error) {
+	targetVer := opts.TargetVersion
+	if targetVer <= 0 {
+		targetVer = CurrentConfigSchemaVersion
+	}
+	raw := opts.LegacyContent
+	if len(raw) == 0 {
+		root := opts.Root
+		if strings.TrimSpace(root) == "" {
+			root = "."
+		}
+		legacyPath := filepath.Join(resolveAbs(root), ".exportignore")
+		var readErr error
+		raw, readErr = os.ReadFile(legacyPath)
+		if readErr != nil {
+			return ScaffoldPlan{}, fmt.Errorf("reading legacy config %s: %w", legacyPath, readErr)
+		}
+	}
+
+	converted := []byte(ConvertExportIgnoreToRetaExport(string(raw)))
+	return ScaffoldPlan{
+		SchemaVersion: targetVer,
+		Files: []VirtualFileSpec{
+			{
+				RelPath: RetaExportFileName,
+				Content: converted,
+				Mode:    defaultFilePerm,
+				Action:  patchCreate,
+			},
+		},
+		Patches: []PatchOp{
+			{
+				RelPath: RetaExportFileName,
+				Kind:    patchMigrate,
+				Version: targetVer,
+				Summary: "migrate .exportignore to .retaexport",
+				Content: converted,
+			},
+		},
+		GitIgnorePatterns: HygieneIgnorePatterns(),
+	}, nil
 }
 
 // MigrateLegacyConfig converts root/.exportignore into root/.retaexport content.
@@ -234,18 +509,31 @@ func MigrateLegacyConfig(root string) (newPath, content string, err error) {
 		root = "."
 	}
 	absRoot := resolveAbs(root)
-	legacyPath := filepath.Join(absRoot, ".exportignore")
-	raw, readErr := os.ReadFile(legacyPath)
-	if readErr != nil {
-		return "", "", fmt.Errorf("reading legacy config %s: %w", legacyPath, readErr)
+	plan, err := Migrate(MigrateOptions{Root: absRoot})
+	if err != nil {
+		return "", "", err
 	}
-	return filepath.Join(absRoot, RetaExportFileName), ConvertExportIgnoreToRetaExport(string(raw)), nil
+	if len(plan.Files) == 0 {
+		return "", "", fmt.Errorf("migration produced no output")
+	}
+	return filepath.Join(absRoot, plan.Files[0].RelPath), string(plan.Files[0].Content), nil
 }
 
-func filterByPrefix(candidates []string, prefix string) []string {
+func sanitizeCompletionToken(raw string) string {
+	cleaned := ansiEscapeRE.ReplaceAllString(raw, "")
+	cleaned = strings.ReplaceAll(cleaned, "\x1b", "")
+	cleaned = strings.ReplaceAll(cleaned, ":", "")
+	return strings.TrimSpace(cleaned)
+}
+
+func filterCompletionCandidates(candidates []string, prefix string) CompletionResult {
 	seen := make(map[string]bool, len(candidates))
 	var out []string
-	for _, c := range candidates {
+	for _, raw := range candidates {
+		c := sanitizeCompletionToken(raw)
+		if c == "" {
+			continue
+		}
 		if prefix != "" && !strings.HasPrefix(c, prefix) {
 			continue
 		}
@@ -255,118 +543,272 @@ func filterByPrefix(candidates []string, prefix string) []string {
 		}
 	}
 	sort.Strings(out)
-	return out
+	if len(out) == 0 {
+		return CompletionResult{Directive: CompletionDirectiveNoMatches}
+	}
+	return CompletionResult{
+		Candidates: out,
+		Directive:  CompletionDirectiveCandidates,
+	}
 }
 
-// Complete returns sorted completion candidates for CLI flags, formats, and profiles.
-func Complete(req CompletionRequest) []string {
-	root := req.Root
-	if strings.TrimSpace(root) == "" {
-		root = "."
+func isFilePathFlag(flag string) bool {
+	switch flag {
+	case "-r", "--root", "-d", "--dir", "-o", "--output", "--include":
+		return true
 	}
-	cfg, _, _, _ := loadRetaExport(resolveAbs(root))
-	profiles := AvailableProfiles(cfg)
+	return false
+}
 
-	if len(req.Args) > 0 {
-		prev := req.Args[len(req.Args)-1]
-		switch prev {
-		case "--format":
-			return filterByPrefix(cliCompletionFormats, req.Prefix)
-		case "-p", "--profile":
-			return filterByPrefix(profiles, req.Prefix)
+func extractCompletionContext(args []string, cursorIdx int) (prevArg, prefix string) {
+	if len(args) == 0 {
+		return "", ""
+	}
+	if cursorIdx < 0 {
+		return "", ""
+	}
+	if cursorIdx < len(args) {
+		prefix = args[cursorIdx]
+		if cursorIdx > 0 {
+			prevArg = args[cursorIdx-1]
+		}
+		return prevArg, prefix
+	}
+	return args[len(args)-1], ""
+}
+
+// Complete returns timeout-guarded completion candidates and shell directives.
+func Complete(ctx context.Context, args []string, cursorIdx int, opts ...CompletionOptions) CompletionResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfgOpt := CompletionOptions{Root: ".", Timeout: defaultCompletionTimeout}
+	if len(opts) > 0 {
+		if strings.TrimSpace(opts[0].Root) != "" {
+			cfgOpt.Root = opts[0].Root
+		}
+		if opts[0].Timeout > 0 {
+			cfgOpt.Timeout = opts[0].Timeout
 		}
 	}
 
-	if strings.HasPrefix(req.Prefix, "-") {
-		return filterByPrefix(cliCompletionFlags, req.Prefix)
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfgOpt.Timeout)
+		defer cancel()
+	}
+	if ctx.Err() != nil {
+		return CompletionResult{Directive: CompletionDirectiveNoMatches}
 	}
 
-	var candidates []string
+	prevArg, prefix := extractCompletionContext(args, cursorIdx)
+	if isFilePathFlag(prevArg) {
+		return CompletionResult{Directive: CompletionDirectiveFallbackFiles}
+	}
+
+	var cfg *RetaExportConfig
+	if ctx.Err() == nil {
+		cfg, _, _, _ = loadRetaExport(resolveAbs(cfgOpt.Root))
+	}
+	if ctx.Err() != nil {
+		return CompletionResult{Directive: CompletionDirectiveNoMatches}
+	}
+	profiles := AvailableProfiles(cfg)
+
+	switch prevArg {
+	case "--format":
+		return filterCompletionCandidates(cliCompletionFormats, prefix)
+	case "-p", "--profile":
+		return filterCompletionCandidates(profiles, prefix)
+	}
+
+	if strings.HasPrefix(prefix, "-") {
+		return filterCompletionCandidates(cliCompletionFlags, prefix)
+	}
+
+	candidates := make([]string, 0, len(cliCompletionFlags)+len(profiles)*2+8)
 	candidates = append(candidates, cliCompletionFlags...)
-	candidates = append(candidates, "export", "export-clean", "export-clean-exports", "export-c")
+	candidates = append(candidates,
+		"export",
+		"export-c",
+		"export-code",
+		"export-code-c",
+		"export-clean",
+		"export-clean-exports",
+		"export-map",
+		"export-map-c",
+	)
 	for _, p := range profiles {
+		if p == presetCode {
+			continue
+		}
 		candidates = append(candidates, "export-"+p, "export-"+p+"-c")
 	}
-	if strings.HasPrefix(req.Prefix, "export-") || req.CmdName == "" {
-		return filterByPrefix(candidates, req.Prefix)
-	}
-	return filterByPrefix(append(candidates, profiles...), req.Prefix)
+	return filterCompletionCandidates(candidates, prefix)
 }
 
-// Diagnose runs health checks for export directories, config syntax, and token estimator.
-func Diagnose(ctx DoctorContext) []Diagnostic {
-	root := ctx.Root
+func runDiagnosticSafely(ctx context.Context, name string, checkFn func() Diagnostic) (diag Diagnostic) {
+	if ctx.Err() != nil {
+		return Diagnostic{
+			Name:    name,
+			Status:  DiagnosticSkipped,
+			Message: "check skipped: context cancelled or timed out",
+		}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			diag = Diagnostic{
+				Name:    name,
+				Status:  DiagnosticError,
+				Message: fmt.Sprintf("check %s panicked: %v", name, r),
+			}
+		}
+	}()
+	return checkFn()
+}
+
+func safeHomeDir(homeFn func() (string, error)) func() (string, error) {
+	return func() (string, error) {
+		if homeFn == nil {
+			return os.UserHomeDir()
+		}
+		return homeFn()
+	}
+}
+
+// Diagnose runs timeout-guarded, panic-safe health checks for host doctors.
+func Diagnose(ctx context.Context, opts DoctorContext) []Diagnostic {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = defaultDiagnoseTimeout
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	root := opts.Root
 	if strings.TrimSpace(root) == "" {
 		root = "."
 	}
-	homeFn := ctx.HomeDir
-	if homeFn == nil {
-		homeFn = os.UserHomeDir
-	}
+	homeFn := safeHomeDir(opts.HomeDir)
 	absRoot := resolveAbs(root)
-	var diags []Diagnostic
 
-	if isDangerousPath(absRoot, homeFn) {
-		diags = append(diags, Diagnostic{
-			Name:    "root",
-			Status:  DiagnosticError,
-			Message: fmt.Sprintf("refusing protected root path: %s", absRoot),
-		})
-	} else if info, err := os.Stat(absRoot); err != nil || !info.IsDir() {
-		diags = append(diags, Diagnostic{
-			Name:    "root",
-			Status:  DiagnosticError,
-			Message: fmt.Sprintf("project root is not accessible: %s", absRoot),
-		})
-	} else {
-		diags = append(diags, Diagnostic{
+	diags := make([]Diagnostic, 0, 6)
+	diags = append(diags, runDiagnosticSafely(ctx, "root", func() Diagnostic {
+		if isDangerousPath(absRoot, homeFn) {
+			return Diagnostic{
+				Name:    "root",
+				Status:  DiagnosticError,
+				Message: fmt.Sprintf("refusing protected root path: %s", absRoot),
+			}
+		}
+		info, err := os.Stat(absRoot)
+		if err != nil || !info.IsDir() {
+			return Diagnostic{
+				Name:    "root",
+				Status:  DiagnosticError,
+				Message: fmt.Sprintf("project root is not accessible: %s", absRoot),
+			}
+		}
+		return Diagnostic{
 			Name:    "root",
 			Status:  DiagnosticOK,
 			Message: fmt.Sprintf("project root accessible: %s", absRoot),
-		})
-	}
+		}
+	}))
 
-	exportsDir := filepath.Dir(resolveOutputFromDir(absRoot, ctx.ExportDir, homeFn))
-	if info, err := os.Stat(exportsDir); err == nil {
-		if info.IsDir() {
-			diags = append(diags, Diagnostic{
-				Name:    "exports_dir",
-				Status:  DiagnosticOK,
-				Message: fmt.Sprintf("exports directory ready: %s", exportsDir),
-			})
-		} else {
-			diags = append(diags, Diagnostic{
+	diags = append(diags, runDiagnosticSafely(ctx, "exports_dir", func() Diagnostic {
+		exportsDir := filepath.Dir(resolveOutputFromDir(absRoot, opts.ExportDir, homeFn))
+		info, err := os.Stat(exportsDir)
+		if err == nil {
+			if info.IsDir() {
+				return Diagnostic{
+					Name:    "exports_dir",
+					Status:  DiagnosticOK,
+					Message: fmt.Sprintf("exports directory ready: %s", exportsDir),
+				}
+			}
+			return Diagnostic{
 				Name:    "exports_dir",
 				Status:  DiagnosticError,
 				Message: fmt.Sprintf("exports path is not a directory: %s", exportsDir),
-			})
+			}
 		}
-	} else {
-		diags = append(diags, Diagnostic{
+		return Diagnostic{
 			Name:    "exports_dir",
 			Status:  DiagnosticOK,
 			Message: fmt.Sprintf("exports directory will be created on export: %s", exportsDir),
-		})
-	}
+		}
+	}))
 
-	diags = append(diags, diagnoseConfigHealth(absRoot))
+	diags = append(diags, runDiagnosticSafely(ctx, "config", func() Diagnostic {
+		return diagnoseConfigHealth(absRoot)
+	}))
 
-	probe := estimateTokens("package main\nfunc main() { println(\"ok\") }\n")
-	if probe.ChatGPT > 0 && probe.Gemini > 0 && probe.Claude > 0 {
-		diags = append(diags, Diagnostic{
-			Name:    "token_estimator",
+	diags = append(diags, runDiagnosticSafely(ctx, "templates", diagnoseStarterTemplates))
+
+	diags = append(diags, runDiagnosticSafely(ctx, "clipboard", func() Diagnostic {
+		if opts.ClipboardCheck == nil {
+			return Diagnostic{
+				Name:    "clipboard",
+				Status:  DiagnosticSkipped,
+				Message: "optional clipboard probe not configured",
+			}
+		}
+		if err := opts.ClipboardCheck(ctx); err != nil {
+			return Diagnostic{
+				Name:    "clipboard",
+				Status:  DiagnosticSkipped,
+				Message: fmt.Sprintf("optional clipboard unavailable: %v", err),
+			}
+		}
+		return Diagnostic{
+			Name:    "clipboard",
 			Status:  DiagnosticOK,
-			Message: "token estimator operational (ChatGPT, Gemini, Claude)",
-		})
-	} else {
-		diags = append(diags, Diagnostic{
+			Message: "clipboard integration operational",
+		}
+	}))
+
+	diags = append(diags, runDiagnosticSafely(ctx, "token_estimator", func() Diagnostic {
+		probe := estimateTokens("package main\nfunc main() { println(\"ok\") }\n")
+		if probe.ChatGPT > 0 && probe.Gemini > 0 && probe.Claude > 0 {
+			return Diagnostic{
+				Name:    "token_estimator",
+				Status:  DiagnosticOK,
+				Message: "token estimator operational (ChatGPT, Gemini, Claude)",
+			}
+		}
+		return Diagnostic{
 			Name:    "token_estimator",
 			Status:  DiagnosticError,
 			Message: "token estimator failed self-check",
-		})
-	}
+		}
+	}))
 
 	return diags
+}
+
+func diagnoseStarterTemplates() Diagnostic {
+	cfg, issues := ParseRetaExport(defaultRetaExportTemplate)
+	issues = append(issues, ValidateRetaExport(cfg)...)
+	if errs := filterDSLErrors(issues); len(errs) > 0 {
+		return Diagnostic{
+			Name:    "templates",
+			Status:  DiagnosticError,
+			Message: "built-in .retaexport template is invalid",
+			Details: strings.Split(formatDSLIssues(errs), "; "),
+		}
+	}
+	return Diagnostic{
+		Name:    "templates",
+		Status:  DiagnosticOK,
+		Message: "built-in starter templates valid",
+	}
 }
 
 func diagnoseConfigHealth(absRoot string) Diagnostic {

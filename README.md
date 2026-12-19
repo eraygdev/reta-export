@@ -13,10 +13,10 @@
 
 ## Features
 
-- **Profile DSL (`.retaexport`) & Legacy `.exportignore`** — Supports `[profile]` sections, `INCLUDE`/`DETAILED`/`HIDDEN` directives, `**` globs, `!` negation, `extends` inheritance, and line-numbered diagnostics.
-- **Built-in Presets & Subcommands** — Zero-config `default`, `code`, `docs`, `test`/`tests`, and `repomap` presets via `--profile` or `export-<profile>` invocations.
+- **Profile DSL (`.retaexport`) & Legacy `.exportignore`** — Supports `[profile]` / `##NEW` sections, `INCLUDE`/`DETAILED`/`HIDDEN` directives, `**` globs, `!` negation, `extends` inheritance, reserved command enforcement (`c`, `code`, `*-c`), and line-numbered diagnostics.
+- **Built-in Presets & Subcommands** — Zero-config `default`, `code`, `docs`, `test`/`tests`, and `repomap` presets via `--profile`, `--stdout`, or `export-<profile>[-c]` invocations.
 - **Zero-CGO Multi-Language Repo Map** — Extracts imports (classified as internal vs external) and symbols for Go, TS/JS, Python, Rust, and Shell, supporting `--format repomap` and `--format tiered`.
-- **Host Integration Contract** — Exposes `RunInvocationWithDeps`, `StarterTemplates`, `Scaffold`, `MigrateLegacyConfig`, `Complete`, `Diagnose`, `ExportsDir`, and `LatestExportPath`.
+- **Host Integration Contract** — Exposes `Execute`, `RunInvocationWithDeps`, `CLIError`, `StarterTemplates`, `HygieneIgnorePatterns`, `Scaffold`, `Migrate`, `Complete`, `Diagnose`, `ExportsDir`, and `LatestExportPath`.
 
 ## Quick Start
 
@@ -39,6 +39,9 @@ go build -o reta-export ./cmd/reta-export
 ```bash
 # Export current project to exports/project_export.md
 ./reta-export -r .
+
+# Write rendered payload only to stdout (logs/warnings stay on stderr)
+./reta-export -r . --stdout
 
 # Export code only, or use built-in presets / Repo Map formats
 ./reta-export export-code -r .

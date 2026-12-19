@@ -5,50 +5,92 @@ import (
 	"strings"
 )
 
+const (
+	// ExitOK indicates successful execution.
+	ExitOK = 0
+	// ExitFailure indicates runtime, config, or validation failure.
+	ExitFailure = 1
+	// ExitUsage indicates invalid CLI flags or arguments.
+	ExitUsage = 2
+)
+
+// ErrorKind categorizes CLI and library failures.
+type ErrorKind string
+
+const (
+	ErrKindUsage      ErrorKind = "usage"
+	ErrKindValidation ErrorKind = "validation"
+	ErrKindConfig     ErrorKind = "config"
+	ErrKindSafety     ErrorKind = "safety"
+	ErrKindIO         ErrorKind = "io"
+	ErrKindEmpty      ErrorKind = "empty"
+	ErrKindClipboard  ErrorKind = "clipboard"
+)
+
 // ExitCoder exposes a CLI exit code.
 type ExitCoder interface {
 	error
 	ExitCode() int
 }
 
-type exitError struct {
-	code int
-	msg  string
-	err  error
+// CLIError represents a structured error with an exit code.
+type CLIError struct {
+	Code     int
+	Kind     ErrorKind
+	Message  string
+	Err      error
+	Reported bool
 }
 
-func (e *exitError) Error() string {
-	if e.msg != "" {
-		return e.msg
+func (e *CLIError) Error() string {
+	if e.Message != "" && e.Err != nil {
+		return fmt.Sprintf("%s: %v", e.Message, e.Err)
 	}
-	if e.err != nil {
-		return e.err.Error()
+	if e.Message != "" {
+		return e.Message
 	}
-	return fmt.Sprintf("exit code %d", e.code)
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("exit code %d", e.Code)
 }
 
-func (e *exitError) ExitCode() int {
-	return e.code
+// ExitCode returns the process exit status.
+func (e *CLIError) ExitCode() int {
+	return e.Code
 }
 
-func (e *exitError) Unwrap() error {
-	return e.err
+// Unwrap returns the underlying error.
+func (e *CLIError) Unwrap() error {
+	return e.Err
 }
 
 func exitErr(code int, format string, a ...any) error {
+	kind := ErrKindValidation
+	if code == ExitUsage {
+		kind = ErrKindUsage
+	}
+	return exitErrKind(code, kind, format, a...)
+}
+
+func exitErrKind(code int, kind ErrorKind, format string, a ...any) error {
 	msg := ""
 	if format != "" || len(a) > 0 {
 		msg = fmt.Sprintf(format, a...)
 	}
-	return &exitError{code: code, msg: msg}
+	return &CLIError{Code: code, Kind: kind, Message: msg}
 }
 
 func wrapErr(code int, err error, format string, a ...any) error {
+	return wrapErrKind(code, ErrKindIO, err, format, a...)
+}
+
+func wrapErrKind(code int, kind ErrorKind, err error, format string, a ...any) error {
 	msg := ""
 	if format != "" || len(a) > 0 {
 		msg = fmt.Sprintf(format, a...)
 	}
-	return &exitError{code: code, msg: msg, err: err}
+	return &CLIError{Code: code, Kind: kind, Message: msg, Err: err}
 }
 
 type flagParser struct {
@@ -141,19 +183,29 @@ func (p *flagParser) parseLongFlag(args []string, idx int) (int, error) {
 func (p *flagParser) parseShortFlag(args []string, idx int) (int, error) {
 	arg := args[idx]
 	short := strings.TrimPrefix(arg, "-")
+	inlineVal := ""
+	hasValue := false
+	if eqIdx := strings.IndexByte(short, '='); eqIdx >= 0 {
+		inlineVal = short[eqIdx+1:]
+		short = short[:eqIdx]
+		hasValue = true
+	}
 	canonical, hasAlias := p.aliases[short]
 	if !hasAlias {
-		canonical = short
+		return idx, exitErrKind(ExitUsage, ErrKindUsage, "unknown option: %s", arg)
 	}
 	if bTarget, ok := p.boolFlags[canonical]; ok {
+		if hasValue {
+			return idx, exitErrKind(ExitUsage, ErrKindUsage, "option -%s does not take a value", short)
+		}
 		*bTarget = true
 		return idx, nil
 	}
-	nextIdx, isHandled, err := p.assignFlagValue(canonical, "option "+arg, "", false, args, idx)
+	nextIdx, isHandled, err := p.assignFlagValue(canonical, "option -"+short, inlineVal, hasValue, args, idx)
 	if isHandled || err != nil {
 		return nextIdx, err
 	}
-	return idx, exitErr(2, "unknown option: %s", arg)
+	return idx, exitErrKind(ExitUsage, ErrKindUsage, "unknown option: %s", arg)
 }
 
 func (p *flagParser) Parse(args []string) ([]string, error) {

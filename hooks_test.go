@@ -1,6 +1,8 @@
 package retaexport
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,25 +14,51 @@ func TestStarterTemplatesScaffoldAndMigrate(t *testing.T) {
 	if len(templates[".exportignore"]) == 0 || len(templates[".retaexport"]) == 0 {
 		t.Fatalf("StarterTemplates missing expected templates")
 	}
+	if len(HygieneIgnorePatterns()) == 0 {
+		t.Fatalf("HygieneIgnorePatterns must not be empty")
+	}
 
 	proj := t.TempDir()
-	dryRes, err := Scaffold(proj, false, true)
-	if err != nil || len(dryRes) != 1 || dryRes[0].Action != "would_create" {
-		t.Fatalf("Scaffold dry-run = (%+v, %v), want would_create", dryRes, err)
+	plan, err := Scaffold(ScaffoldOptions{Root: proj})
+	if err != nil {
+		t.Fatalf("Scaffold failed: %v", err)
+	}
+	if len(plan.Files) != 1 || plan.Files[0].Action != "create" || plan.Files[0].RelPath != RetaExportFileName {
+		t.Fatalf("unexpected initial Scaffold plan: %+v", plan)
 	}
 	if _, statErr := os.Stat(filepath.Join(proj, RetaExportFileName)); !os.IsNotExist(statErr) {
-		t.Fatal("dry-run must not write files")
+		t.Fatal("Scaffold must not write directly to disk")
 	}
 
-	createRes, err := Scaffold(proj, false, false)
-	if err != nil || len(createRes) != 1 || createRes[0].Action != "created" {
-		t.Fatalf("Scaffold create = (%+v, %v), want created", createRes, err)
+	v1Content := "[default]\nHIDDEN *.log\n"
+	updPlan, err := Scaffold(ScaffoldOptions{
+		Update:        true,
+		TargetVersion: CurrentConfigSchemaVersion,
+		ExistingFiles: map[string][]byte{
+			RetaExportFileName: []byte(v1Content),
+			".exportignore":    []byte("secret.txt\n"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Scaffold update failed: %v", err)
 	}
+	if len(updPlan.Patches) != 2 {
+		t.Fatalf("expected 2 patch ops, got %+v", updPlan.Patches)
+	}
+	assertContains(t, string(updPlan.Files[0].Content), schemaVersionHeaderPrefix+"2")
+	assertContains(t, string(updPlan.Files[0].Content), "HIDDEN .env")
+	assertContains(t, string(updPlan.Files[1].Content), DetailedHeading)
 
 	writeTestFile(t, filepath.Join(proj, ".exportignore"), "secret.txt\n")
-	updRes, err := Scaffold(proj, true, false)
-	if err != nil || len(updRes) != 2 || updRes[1].Action != "updated" {
-		t.Fatalf("Scaffold update = (%+v, %v), want updated", updRes, err)
+	migPlan, err := Migrate(MigrateOptions{Root: proj})
+	if err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+	if len(migPlan.Files) != 1 || migPlan.Files[0].RelPath != RetaExportFileName {
+		t.Fatalf("unexpected Migrate plan: %+v", migPlan)
+	}
+	if _, statErr := os.Stat(filepath.Join(proj, RetaExportFileName)); !os.IsNotExist(statErr) {
+		t.Fatal("Migrate must not write directly to disk")
 	}
 
 	newPath, migrated, err := MigrateLegacyConfig(proj)
@@ -44,7 +72,53 @@ func TestStarterTemplatesScaffoldAndMigrate(t *testing.T) {
 	assertContains(t, migrated, "DETAILED secret.txt")
 }
 
-func TestExportsHandoffCompleteAndDiagnose(t *testing.T) {
+func TestCompleteSignalsSanitizationAndTimeout(t *testing.T) {
+	proj := t.TempDir()
+	writeTestFile(t, filepath.Join(proj, ".retaexport"), "[default]\nHIDDEN .env\n[frontend]\nextends = default\n")
+
+	ctx := context.Background()
+	opt := CompletionOptions{Root: proj}
+
+	cases := []struct {
+		name      string
+		args      []string
+		cursor    int
+		wantDir   CompletionDirective
+		wantMatch string
+	}{
+		{"profile_flag", []string{"--profile", "front"}, 1, CompletionDirectiveCandidates, "frontend"},
+		{"format_flag", []string{"--format", "t"}, 1, CompletionDirectiveCandidates, "tiered"},
+		{"subcommand_with_c_variant", []string{"export-front"}, 0, CompletionDirectiveCandidates, "export-frontend-c"},
+		{"path_flag_fallback", []string{"-r", "src/"}, 1, CompletionDirectiveFallbackFiles, ""},
+		{"no_matches_signal", []string{"--profile", "zzz-missing"}, 1, CompletionDirectiveNoMatches, ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := Complete(ctx, tc.args, tc.cursor, opt)
+			if res.Directive != tc.wantDir {
+				t.Fatalf("Directive = %q, want %q (candidates=%v)", res.Directive, tc.wantDir, res.Candidates)
+			}
+			if tc.wantMatch != "" {
+				assertContains(t, strings.Join(res.Candidates, ","), tc.wantMatch)
+			}
+			for _, cand := range res.Candidates {
+				if strings.Contains(cand, ":") || strings.Contains(cand, "\x1b") {
+					t.Fatalf("candidate %q contains raw colon or ANSI escape", cand)
+				}
+			}
+		})
+	}
+
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	cancelledRes := Complete(cancelledCtx, []string{"export-"}, 0, opt)
+	if cancelledRes.Directive != CompletionDirectiveNoMatches {
+		t.Fatalf("cancelled Complete() directive = %q, want %q", cancelledRes.Directive, CompletionDirectiveNoMatches)
+	}
+}
+
+func TestExportsHandoffAndDiagnoseSafety(t *testing.T) {
 	proj := t.TempDir()
 	writeTestFile(t, filepath.Join(proj, ".retaexport"), "[default]\nHIDDEN .env\n[frontend]\nextends = default\n")
 
@@ -57,33 +131,51 @@ func TestExportsHandoffCompleteAndDiagnose(t *testing.T) {
 		t.Fatalf("LatestExportPath() = %q", defaultOut)
 	}
 
-	profileCompletions := Complete(CompletionRequest{
-		Root:   proj,
-		Args:   []string{"--profile"},
-		Prefix: "front",
+	diags := Diagnose(context.Background(), DoctorContext{
+		Root:      proj,
+		ExportDir: "exports",
+		ClipboardCheck: func(context.Context) error {
+			return errors.New("headless CI: xclip unavailable")
+		},
 	})
-	if strings.Join(profileCompletions, ",") != "frontend" {
-		t.Fatalf("Complete(--profile front) = %v", profileCompletions)
-	}
-
-	formatCompletions := Complete(CompletionRequest{
-		Root:   proj,
-		Args:   []string{"--format"},
-		Prefix: "t",
-	})
-	if strings.Join(formatCompletions, ",") != "tiered" {
-		t.Fatalf("Complete(--format t) = %v", formatCompletions)
-	}
-
-	diags := Diagnose(DoctorContext{Root: proj, ExportDir: "exports"})
+	foundSkippedClip := false
 	for _, d := range diags {
 		if d.Status == DiagnosticError {
 			t.Fatalf("unexpected error diagnostic: %+v", d)
 		}
+		if d.Name == "clipboard" && d.Status == DiagnosticSkipped {
+			foundSkippedClip = true
+		}
+	}
+	if !foundSkippedClip {
+		t.Fatalf("expected optional clipboard failure to report DiagnosticSkipped: %+v", diags)
+	}
+
+	panicDiags := Diagnose(context.Background(), DoctorContext{
+		Root:    proj,
+		HomeDir: func() (string, error) { panic("boom") },
+	})
+	foundPanicErr := false
+	for _, d := range panicDiags {
+		if d.Name == "root" && d.Status == DiagnosticError {
+			foundPanicErr = true
+		}
+	}
+	if !foundPanicErr {
+		t.Fatalf("expected panic to be recovered as DiagnosticError: %+v", panicDiags)
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	skipDiags := Diagnose(cancelledCtx, DoctorContext{Root: proj})
+	for _, d := range skipDiags {
+		if d.Status != DiagnosticSkipped {
+			t.Fatalf("expected DiagnosticSkipped on cancelled ctx, got %+v", d)
+		}
 	}
 
 	writeTestFile(t, filepath.Join(proj, ".retaexport"), "[broken\n")
-	badDiags := Diagnose(DoctorContext{Root: proj, ExportDir: "exports"})
+	badDiags := Diagnose(context.Background(), DoctorContext{Root: proj, ExportDir: "exports"})
 	foundErr := false
 	for _, d := range badDiags {
 		if d.Name == "config" && d.Status == DiagnosticError {

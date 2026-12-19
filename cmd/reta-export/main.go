@@ -19,7 +19,16 @@ func main() {
 		err = retaexport.Run(os.Args[1:])
 	}
 	if err == nil {
-		os.Exit(0)
+		os.Exit(retaexport.ExitOK)
+	}
+	var cliErr *retaexport.CLIError
+	if errors.As(err, &cliErr) {
+		if !cliErr.Reported {
+			if msg := cliErr.Error(); msg != "" {
+				fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
+			}
+		}
+		os.Exit(cliErr.ExitCode())
 	}
 	var exitCoder retaexport.ExitCoder
 	if errors.As(err, &exitCoder) {
@@ -29,5 +38,5 @@ func main() {
 		os.Exit(exitCoder.ExitCode())
 	}
 	fmt.Fprintf(os.Stderr, "Error: %s\n", err.Error())
-	os.Exit(1)
+	os.Exit(retaexport.ExitFailure)
 }
