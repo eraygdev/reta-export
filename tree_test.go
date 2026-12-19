@@ -80,3 +80,36 @@ func TestNewTreeExplicitIncludeAndDetailed(t *testing.T) {
 	assertContains(t, out, "logo.svg")
 	assertContains(t, out, "[1 .png · 3 bytes]")
 }
+
+func TestNewTreeDirTargetWithoutTrailingSlashAndSiblingExports(t *testing.T) {
+	proj := t.TempDir()
+	writeTestFile(t, filepath.Join(proj, "exports", "old.md"), "root-export")
+	writeTestFile(t, filepath.Join(proj, "reta-apply", "web", "app.ts"), "export {};\n")
+	writeTestFile(t, filepath.Join(proj, "reta-apply", "exports", "old.md"), "apply-export")
+	writeTestFile(t, filepath.Join(proj, "reta-system", "main.go"), "package main\nfunc main() {}\n")
+	writeTestFile(t, filepath.Join(proj, "reta-system", "internal", "svc.go"), "package internal\n")
+	writeTestFile(t, filepath.Join(proj, "reta-system", "exports", "prev.md"), "system-export")
+
+	writeTestFile(t, filepath.Join(proj, ".retaexport"), strings.Join([]string{
+		"##NEW noweb",
+		"##TREE hi",
+		"##DETAILED",
+		"reta-apply/web",
+		"",
+		"##NEWTREE hi",
+		"reta-system",
+	}, "\n")+"\n")
+
+	deps, _ := testDeps(t)
+	assertExitCode(t, RunInvocationWithDeps("export-noweb", []string{"-r", proj}, deps), 0)
+	out := readTestFile(t, filepath.Join(proj, "exports", "export_noweb.md"))
+
+	assertContains(t, out, "## Tree: `hi`")
+	assertContains(t, out, "reta-system/")
+	assertContains(t, out, "main.go")
+	assertContains(t, out, "svc.go")
+	assertContains(t, out, "exports/ (13.0 B, omitted)")
+	assertNotContains(t, out, "reta-apply/")
+	assertNotContains(t, out, "root-export")
+	assertContains(t, out, "## `reta-apply/web/`")
+}

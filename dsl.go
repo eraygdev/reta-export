@@ -13,13 +13,13 @@ const (
 	// RetaExportFileName is the profile DSL filename.
 	RetaExportFileName = ".retaexport"
 
-	newProfileDirective  = "##NEW"
-	newTreeDirective     = "##NEWTREE"
-	includeRuleDirective = "##INCLUDE"
+	newProfileDirective   = "##NEW"
+	newTreeDirective      = "##NEWTREE"
+	includeRuleDirective  = "##INCLUDE"
 	detailedRuleDirective = "##DETAILED"
-	hiddenRuleDirective  = "##HIDDEN"
-	treeRefDirective     = "##TREE"
-	clipboardSuffix      = "-c"
+	hiddenRuleDirective   = "##HIDDEN"
+	treeRefDirective      = "##TREE"
+	clipboardSuffix       = "-c"
 
 	formatFull    = "full"
 	formatRepoMap = "repomap"
@@ -479,13 +479,32 @@ func hasDSLIncludeSubpath(relPosix string, rules []compiledDSLRule) bool {
 		return false
 	}
 	clean := strings.TrimRight(relPosix, "/")
+	cleanSegs := strings.Split(clean, "/")
 	for _, rule := range rules {
 		if rule.negated {
 			continue
 		}
 		trimmed := strings.TrimLeft(rule.pattern, "/")
+		if strings.HasPrefix(trimmed, "**/") {
+			return true
+		}
+		if dsIdx := strings.Index(trimmed, "**"); dsIdx > 0 {
+			prefix := strings.TrimRight(trimmed[:dsIdx], "/")
+			if prefix == "" || clean == prefix || strings.HasPrefix(clean, prefix+"/") || strings.HasPrefix(prefix, clean+"/") {
+				return true
+			}
+		}
 		if len(trimmed) > len(clean) && trimmed[len(clean)] == '/' && strings.HasPrefix(trimmed, clean) {
 			return true
+		}
+		if strings.ContainsAny(trimmed, "*?[") && !strings.Contains(trimmed, "**") {
+			trimmedSegs := strings.Split(strings.TrimRight(trimmed, "/"), "/")
+			if len(trimmedSegs) > len(cleanSegs) {
+				prefixPat := strings.Join(trimmedSegs[:len(cleanSegs)], "/")
+				if re, err := compileDSLGlob(prefixPat); err == nil && re.MatchString(clean) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -633,11 +652,11 @@ func parseBlockHeader(line string) (rawName, kind string, isHeader bool, errMsg 
 	return "", "", false, ""
 }
 
-func ensureDefaultBlock(cfg *RetaExportConfig) *RetaExportProfile {
+func ensureDefaultBlock(cfg *RetaExportConfig, lineNum int) *RetaExportProfile {
 	if prof, ok := cfg.Profiles[presetDefault]; ok {
 		return prof
 	}
-	prof := &RetaExportProfile{Name: presetDefault, Kind: blockKindDefault}
+	prof := &RetaExportProfile{Name: presetDefault, Kind: blockKindDefault, DefinedLine: lineNum}
 	cfg.Profiles[presetDefault] = prof
 	cfg.Order = append(cfg.Order, presetDefault)
 	return prof
@@ -708,7 +727,7 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 
 		if rest, ok := matchHashDirective(line, includeRuleDirective); ok {
 			if current == nil {
-				current = ensureDefaultBlock(cfg)
+				current = ensureDefaultBlock(cfg, lineNum)
 			}
 			flags, flagErr := parseRuleFlags(rest, lineNum)
 			if flagErr != nil {
@@ -721,7 +740,7 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 		}
 		if rest, ok := matchHashDirective(line, detailedRuleDirective); ok {
 			if current == nil {
-				current = ensureDefaultBlock(cfg)
+				current = ensureDefaultBlock(cfg, lineNum)
 			}
 			flags, flagErr := parseRuleFlags(rest, lineNum)
 			if flagErr != nil {
@@ -734,7 +753,7 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 		}
 		if rest, ok := matchHashDirective(line, hiddenRuleDirective); ok {
 			if current == nil {
-				current = ensureDefaultBlock(cfg)
+				current = ensureDefaultBlock(cfg, lineNum)
 			}
 			flags, flagErr := parseRuleFlags(rest, lineNum)
 			if flagErr != nil {
@@ -747,7 +766,7 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 		}
 		if rest, ok := matchHashDirective(line, treeRefDirective); ok {
 			if current == nil {
-				current = ensureDefaultBlock(cfg)
+				current = ensureDefaultBlock(cfg, lineNum)
 			}
 			if current.Kind == blockKindTree {
 				issues = append(issues, DSLIssue{Line: lineNum, Severity: severityError, Message: "cannot embed ##TREE inside ##NEWTREE"})
@@ -1112,6 +1131,47 @@ func ResolveProfileForMode(cfg *RetaExportConfig, profileName, activeMode string
 		Hidden:          compHid,
 		IncludePatterns: incPatterns,
 	}, issues
+}
+
+func resolveRulesForRoot(root string, rules []compiledDSLRule) []compiledDSLRule {
+	if len(rules) == 0 || strings.TrimSpace(root) == "" {
+		return rules
+	}
+	var out []compiledDSLRule
+	for i, rule := range rules {
+		if rule.dirOnly || strings.ContainsAny(rule.pattern, "*?[") {
+			continue
+		}
+		targetAbs := filepath.Join(root, filepath.FromSlash(rule.pattern))
+		info, err := os.Stat(targetAbs)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if out == nil {
+			out = make([]compiledDSLRule, len(rules))
+			copy(out, rules)
+		}
+		base := strings.TrimRight(rule.pattern, "/")
+		out[i] = compiledDSLRule{
+			dirOnly:  true,
+			base:     base,
+			hasSlash: strings.Contains(base, "/"),
+			negated:  rule.negated,
+			pattern:  base + "/",
+		}
+	}
+	if out == nil {
+		return rules
+	}
+	return out
+}
+
+func resolveProfileForRoot(root string, prof ResolvedProfile) ResolvedProfile {
+	prof.TreeTargets = resolveRulesForRoot(root, prof.TreeTargets)
+	prof.Include = resolveRulesForRoot(root, prof.Include)
+	prof.Detailed = resolveRulesForRoot(root, prof.Detailed)
+	prof.Hidden = resolveRulesForRoot(root, prof.Hidden)
+	return prof
 }
 
 // ValidateRetaExport validates all profile definitions and tree references.

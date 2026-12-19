@@ -301,7 +301,25 @@ func readVirtualOrDisk(opts ScaffoldOptions, relPath string) ([]byte, bool, erro
 	return raw, true, nil
 }
 
+func hasV3DSLDirective(line string) bool {
+	for _, kw := range []string{
+		newProfileDirective,
+		newTreeDirective,
+		includeRuleDirective,
+		detailedRuleDirective,
+		hiddenRuleDirective,
+		treeRefDirective,
+	} {
+		if _, ok := matchHashDirective(line, kw); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func detectRetaExportVersion(raw string) int {
+	hasManagedMarker := false
+	hasV3Directive := false
 	for _, rawLine := range strings.Split(normalizeText(raw), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if strings.HasPrefix(line, schemaVersionHeaderPrefix) {
@@ -310,6 +328,18 @@ func detectRetaExportVersion(raw string) int {
 				return v
 			}
 		}
+		if line == managedBlockStartMarker {
+			hasManagedMarker = true
+		}
+		if hasV3DSLDirective(line) {
+			hasV3Directive = true
+		}
+	}
+	if hasV3Directive {
+		return CurrentConfigSchemaVersion
+	}
+	if hasManagedMarker {
+		return 2
 	}
 	return 1
 }
@@ -373,6 +403,17 @@ func stripLegacySchemaPreamble(lines []string) []string {
 	return out
 }
 
+func isBlockHeaderLine(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		return true
+	}
+	if _, ok := matchHashDirective(trimmed, newProfileDirective); ok {
+		return true
+	}
+	_, ok := matchHashDirective(trimmed, newTreeDirective)
+	return ok
+}
+
 func ensureEnvSecretsHiddenInUpgrade(updated string) string {
 	if strings.Contains(updated, "[default]") {
 		if !strings.Contains(updated, "HIDDEN .env\n") && !strings.HasSuffix(strings.TrimSpace(updated), "HIDDEN .env") {
@@ -383,16 +424,61 @@ func ensureEnvSecretsHiddenInUpgrade(updated string) string {
 		}
 		return updated
 	}
-	if strings.Contains(updated, hiddenRuleDirective) {
-		if !strings.Contains(updated, "\n.env\n") && !strings.HasSuffix(strings.TrimSpace(updated), "\n.env") {
-			updated = strings.Replace(updated, hiddenRuleDirective+"\n", hiddenRuleDirective+"\n.env\n", 1)
+
+	lines := strings.Split(strings.TrimSuffix(updated, "\n"), "\n")
+	firstBlockIdx := len(lines)
+	topHiddenIdx := -1
+	hasEnv := false
+	hasEnvLocal := false
+	for i, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if isBlockHeaderLine(trimmed) {
+			firstBlockIdx = i
+			break
 		}
-		if !strings.Contains(updated, "\n.env.local") {
-			updated = strings.Replace(updated, hiddenRuleDirective+"\n", hiddenRuleDirective+"\n.env.local\n", 1)
+		if _, ok := matchHashDirective(trimmed, hiddenRuleDirective); ok && topHiddenIdx == -1 {
+			topHiddenIdx = i
 		}
-		return updated
+		if trimmed == ".env" {
+			hasEnv = true
+		}
+		if trimmed == ".env.local" {
+			hasEnvLocal = true
+		}
 	}
-	return strings.TrimRight(updated, "\n") + "\n\n##HIDDEN\n.env\n.env.local\n"
+
+	if topHiddenIdx != -1 {
+		var add []string
+		if !hasEnv {
+			add = append(add, ".env")
+		}
+		if !hasEnvLocal {
+			add = append(add, ".env.local")
+		}
+		if len(add) == 0 {
+			return updated
+		}
+		out := make([]string, 0, len(lines)+len(add))
+		out = append(out, lines[:topHiddenIdx+1]...)
+		out = append(out, add...)
+		out = append(out, lines[topHiddenIdx+1:]...)
+		return strings.Join(out, "\n") + "\n"
+	}
+
+	insertBlock := []string{hiddenRuleDirective, ".env", ".env.local"}
+	out := make([]string, 0, len(lines)+len(insertBlock)+1)
+	out = append(out, lines[:firstBlockIdx]...)
+	if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+		out = append(out, "")
+	}
+	out = append(out, insertBlock...)
+	if firstBlockIdx < len(lines) {
+		if strings.TrimSpace(lines[firstBlockIdx]) != "" {
+			out = append(out, "")
+		}
+		out = append(out, lines[firstBlockIdx:]...)
+	}
+	return strings.Join(out, "\n") + "\n"
 }
 
 func upgradeRetaExportToVersion(raw string, targetVer int) (string, bool, error) {

@@ -311,6 +311,19 @@ func TestDSLNegationInheritanceAndPresets(t *testing.T) {
 	testsOut := readTestFile(t, outPath)
 	assertContains(t, testsOut, "src/app_test.go")
 	assertNotContains(t, testsOut, "src/app.go")
+
+	writeTestFile(t, filepath.Join(proj, "reta-apply", "web", "app.ts"), "export const webSecret = 1;\n")
+	writeTestFile(t, filepath.Join(proj, "reta-apply", "web", "types.ts"), "export type SharedType = string;\n")
+	writeTestFile(t, filepath.Join(proj, ".retaexport"), strings.Join([]string{
+		"##DETAILED",
+		"reta-apply/web",
+		"!reta-apply/web/types.ts",
+	}, "\n")+"\n")
+	assertExitCode(t, RunInvocationWithDeps("export", []string{"-r", proj}, deps), 0)
+	negDirOut := readTestFile(t, outPath)
+	assertContains(t, negDirOut, "SharedType")
+	assertContains(t, negDirOut, "## `reta-apply/web/app.ts`")
+	assertNotContains(t, negDirOut, "webSecret")
 }
 
 func TestSubcommandInvocationAndLegacyFallback(t *testing.T) {

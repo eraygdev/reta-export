@@ -117,11 +117,23 @@ func isBinaryFileHead(path string) bool {
 
 func hasNonDirTargetGlob(targets []compiledDSLRule) bool {
 	for _, rule := range targets {
-		if !rule.negated && !rule.dirOnly && !rule.hasSlash {
+		if !rule.negated && !rule.dirOnly && (!rule.hasSlash || strings.Contains(rule.pattern, "**")) {
 			return true
 		}
 	}
 	return false
+}
+
+func isExcludedByTargets(relPosix string, isDir bool, targets []compiledDSLRule) bool {
+	relClean := strings.TrimRight(relPosix, "/")
+	baseName := filepath.Base(filepath.FromSlash(relClean))
+	lastNegated := false
+	for _, rule := range targets {
+		if dslRuleMatches(relClean, baseName, isDir, rule) {
+			lastNegated = rule.negated
+		}
+	}
+	return lastNegated
 }
 
 func isTreeTargetDir(relPosix string, targets []compiledDSLRule) bool {
@@ -232,7 +244,7 @@ func hasTreeForceIncludeDescendant(root, dirAbs string, prof ResolvedProfile, sk
 	return false
 }
 
-func buildTreeDirNode(root, curDir, relDir string, prof ResolvedProfile, skipAbs string) (*treeDirNode, int, int64) {
+func buildTreeDirNode(root, curDir, relDir string, prof ResolvedProfile, skipAbs string, inMatchedDir bool) (*treeDirNode, int, int64) {
 	entries, err := os.ReadDir(curDir)
 	if err != nil {
 		return nil, 0, 0
@@ -275,19 +287,34 @@ func buildTreeDirNode(root, curDir, relDir string, prof ResolvedProfile, skipAbs
 			explicitIncludeDir := matchesDSLPatterns(relPosix, true, prof.Include) || hasDSLIncludeSubpath(relPosix, prof.Include)
 			forceSummary := explicitIncludeDir
 			forceHidden := explicitIncludeDir
+			childInMatchedDir := inMatchedDir
 			if hasTargets {
-				if !isTreeTargetDir(relPosix, prof.TreeTargets) && !allowAnyDirGlob {
+				if inMatchedDir {
+					if isExcludedByTargets(relPosix, true, prof.TreeTargets) {
+						childInMatchedDir = false
+					}
+				} else if isDirectTreeTargetDir(relPosix, prof.TreeTargets) && !hasDSLIncludeSubpath(relPosix, prof.TreeTargets) {
+					if matchesDSLPatterns(relPosix, true, prof.TreeTargets) {
+						childInMatchedDir = true
+					}
+				}
+				if !inMatchedDir && !isTreeTargetDir(relPosix, prof.TreeTargets) && !allowAnyDirGlob {
 					continue
 				}
-				if isInsideTreeTargetDir(relPosix, prof.TreeTargets) {
-					forceSummary = true
+				if inMatchedDir && !childInMatchedDir && !hasDSLIncludeSubpath(relPosix, prof.TreeTargets) {
+					continue
 				}
 				if isDirectTreeTargetDir(relPosix, prof.TreeTargets) {
+					forceSummary = true
 					forceHidden = true
 				}
 			}
 
+			inCurrentTarget := !hasTargets || childInMatchedDir || isInsideTreeTargetDir(relPosix, prof.TreeTargets)
 			if det, checkKids := matchesDSLDirDecision(relPosix, prof.Detailed); det && !checkKids {
+				if !inCurrentTarget {
+					continue
+				}
 				sz := dirTotalSize(full)
 				node.dirs = append(node.dirs, &treeDirNode{
 					name:     name,
@@ -306,7 +333,11 @@ func buildTreeDirNode(root, curDir, relDir string, prof ResolvedProfile, skipAbs
 				}
 			}
 			if !forceSummary && name != ".github" && summaryDirs[name] {
-				if !hasTreeForceIncludeDescendant(root, full, prof, skipAbs) {
+				if hasTargets && !inCurrentTarget {
+					if isExportsDirName(name) {
+						continue
+					}
+				} else if !hasTreeForceIncludeDescendant(root, full, prof, skipAbs) {
 					sz := dirTotalSize(full)
 					node.dirs = append(node.dirs, &treeDirNode{
 						name:     name,
@@ -320,7 +351,7 @@ func buildTreeDirNode(root, curDir, relDir string, prof ResolvedProfile, skipAbs
 				}
 			}
 
-			child, childEntries, childBytes := buildTreeDirNode(root, full, relPosix, prof, skipAbs)
+			child, childEntries, childBytes := buildTreeDirNode(root, full, relPosix, prof, skipAbs, childInMatchedDir)
 			if child == nil {
 				continue
 			}
@@ -343,7 +374,11 @@ func buildTreeDirNode(root, curDir, relDir string, prof ResolvedProfile, skipAbs
 			continue
 		}
 		if hasTargets {
-			if !matchesDSLForceIncludeFile(relPosix, prof.TreeTargets) {
+			if inMatchedDir {
+				if isExcludedByTargets(relPosix, false, prof.TreeTargets) {
+					continue
+				}
+			} else if !matchesDSLForceIncludeFile(relPosix, prof.TreeTargets) {
 				continue
 			}
 		}
@@ -436,7 +471,8 @@ func writeTreeChildren(out *bytes.Buffer, node *treeDirNode, prefix string) {
 }
 
 func renderTreeData(root string, prof ResolvedProfile, skipAbs string) treeRenderResult {
-	rootNode, entries, totalBytes := buildTreeDirNode(root, root, "", prof, skipAbs)
+	prof = resolveProfileForRoot(root, prof)
+	rootNode, entries, totalBytes := buildTreeDirNode(root, root, "", prof, skipAbs, false)
 	if rootNode == nil {
 		return treeRenderResult{}
 	}

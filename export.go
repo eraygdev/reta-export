@@ -1835,6 +1835,9 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 	}
 
 	targetProfile := strings.ToLower(strings.TrimSpace(profileArg))
+	if targetProfile == "map" {
+		targetProfile = presetRepoMap
+	}
 	if targetProfile == "" {
 		if isCodeOnly {
 			targetProfile = presetCode
@@ -1859,6 +1862,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 		if errs := filterDSLErrors(resolveIssues); len(errs) > 0 {
 			return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindConfig, "profile [%s] error: %s", lookupProfile, formatDSLIssues(errs))
 		}
+		resolved = resolveProfileForRoot(root, resolved)
 		activePresetMode = resolved.PresetMode
 		if activePresetMode == presetCode || activeMode == flagCode {
 			activeCodeOnly = true
