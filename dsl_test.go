@@ -248,7 +248,7 @@ func TestV3FlagsPriorityAndNewBlocks(t *testing.T) {
 
 	// ##NEW backend -> export_backend.md with embedded ##TREE assets + clipboard copy.
 	assertExitCode(t, RunInvocationWithDeps("export-backend-c", []string{"-r", proj}, deps), 0)
-	backendPath := filepath.Join(proj, "exports", "export_backend.md")
+	backendPath := resolveAbs(filepath.Join(proj, "exports", "export_backend.md"))
 	if copiedPath != backendPath {
 		t.Fatalf("CopyFile called with %q, want %q", copiedPath, backendPath)
 	}
@@ -291,9 +291,9 @@ func TestDSLNegationInheritanceAndPresets(t *testing.T) {
 	}
 
 	assertExitCode(t, RunInvocationWithDeps("export-client-only-c", []string{"-r", proj}, deps), 0)
-	outPath := filepath.Join(proj, "exports", "project_export.md")
+	outPath := resolveAbs(filepath.Join(proj, "exports", "project_export.md"))
 	if copiedPath != outPath {
-		t.Fatalf("CopyFile called with %q", copiedPath)
+		t.Fatalf("CopyFile called with %q, want %q", copiedPath, outPath)
 	}
 	clientOut := readTestFile(t, outPath)
 	assertContains(t, clientOut, "client/ui.ts")
@@ -347,8 +347,9 @@ func TestSubcommandInvocationAndLegacyFallback(t *testing.T) {
 		return nil
 	}
 	assertExitCode(t, RunInvocationWithDeps("export-c", []string{"-r", proj}, deps), 0)
-	if copiedPath != filepath.Join(proj, "exports", "project_export.md") {
-		t.Fatalf("export-c CopyFile called with %q", copiedPath)
+	wantExportPath := resolveAbs(filepath.Join(proj, "exports", "project_export.md"))
+	if copiedPath != wantExportPath {
+		t.Fatalf("export-c CopyFile called with %q, want %q", copiedPath, wantExportPath)
 	}
 
 	writeTestFile(t, filepath.Join(proj, ".retaexport"), "##NEW c\n##HIDDEN\n.env\n")

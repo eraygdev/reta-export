@@ -41,7 +41,7 @@ func TestNewTreeBlockAndInlineExcludedSummary(t *testing.T) {
 	}
 
 	assertExitCode(t, RunInvocationWithDeps("export-assets-c", []string{"-r", proj}, deps), 0)
-	treePath := filepath.Join(proj, "exports", "tree_assets.md")
+	treePath := resolveAbs(filepath.Join(proj, "exports", "tree_assets.md"))
 	if copiedPath != treePath {
 		t.Fatalf("CopyFile called with %q, want %q", copiedPath, treePath)
 	}
