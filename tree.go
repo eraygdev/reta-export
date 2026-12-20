@@ -115,8 +115,6 @@ func isBinaryFileHead(path string) bool {
 	return isBinaryBytes(buf[:n])
 }
 
-
-
 func isExcludedByTargets(relPosix string, isDir bool, targets []compiledDSLRule) bool {
 	relClean := strings.TrimRight(relPosix, "/")
 	baseName := filepath.Base(filepath.FromSlash(relClean))

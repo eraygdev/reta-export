@@ -115,7 +115,7 @@ var includeExt = map[string]bool{
 	".groovy": true, ".rb": true, ".php": true, ".cs": true, ".fs": true, ".vb": true,
 	".cpp": true, ".cc": true, ".cxx": true, ".c": true, ".h": true, ".hpp": true, ".hxx": true, ".hh": true,
 	".swift": true, ".m": true, ".mm": true, ".lua": true, ".pl": true, ".r": true, ".R": true,
-	".jl": true, ".dart": true, ".ex": true, ".exs": true, ".erl": true,
+	".jl": true, ".dart": true, ".ex": true, ".exs": true, ".erl": true, ".gd": true,
 	".sh": true, ".bash": true, ".zsh": true, ".fish": true, ".ps1": true, ".psm1": true,
 	".json": true, ".jsonc": true, ".json5": true, ".yml": true, ".yaml": true, ".toml": true,
 	".ini": true, ".cfg": true, ".conf": true, ".config": true, ".xml": true, ".plist": true, ".properties": true,

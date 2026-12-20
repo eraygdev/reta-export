@@ -653,6 +653,7 @@ func TestExtensionlessEmptyFileExclusionsAndDirDotCleanExports(t *testing.T) {
 	writeTestFile(t, filepath.Join(proj, "plainbin"), "no shebang here\n")
 	writeTestFile(t, filepath.Join(proj, "package-lock.json"), "{}\n")
 	writeTestFile(t, filepath.Join(proj, "logo.png"), "pngdata")
+	writeTestFile(t, filepath.Join(proj, "client", "tests", "test_core_grid.gd"), "extends Node\n")
 
 	deps, _ := testDeps(t)
 	assertExitCode(t, RunWithDeps([]string{"-r", proj, "--dir", ".", "--clean-exports"}, deps), 1)
@@ -663,6 +664,8 @@ func TestExtensionlessEmptyFileExclusionsAndDirDotCleanExports(t *testing.T) {
 	assertContains(t, exported, "`package-lock.json`")
 	assertContains(t, exported, "`logo.png`")
 	assertContains(t, exported, "content omitted")
+	assertContains(t, exported, "client/tests/test_core_grid.gd")
+	assertContains(t, exported, "```gdscript")
 	assertNotContains(t, exported, "plainbin")
 }
 

@@ -81,7 +81,7 @@ var extLanguageMap = map[string]string{
 	".swift": "swift", ".m": "objectivec", ".mm": "objectivec",
 	".c": "c", ".h": "c", ".cpp": "cpp", ".hpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".hxx": "cpp", ".hh": "cpp",
 	".lua": "lua", ".pl": "perl", ".r": "r", ".R": "r", ".jl": "julia", ".dart": "dart",
-	".ex": "elixir", ".exs": "elixir", ".erl": "erlang",
+	".ex": "elixir", ".exs": "elixir", ".erl": "erlang", ".gd": "gdscript",
 	".sh": "bash", ".bash": "bash", ".zsh": "bash", ".fish": "fish", ".ps1": "powershell", ".psm1": "powershell",
 	".html": "html", ".htm": "html", ".xhtml": "html",
 	".css": "css", ".scss": "scss", ".sass": "sass", ".less": "less",
