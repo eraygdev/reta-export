@@ -1,38 +1,27 @@
 # ===RETA*===
 # DO NOT EDIT THIS BLOCK — managed by reta (update with: reta init --update).
-# reta-export-schema: v2
-#
-# Technical reference for `.retaexport` (AI & human guide):
-#   - Sections:       `[profile]` or `##NEW <name>` (allowed: A-Z, a-z, 0-9, `_`, `-`).
-#   - Reserved names: `c`, `code`, `clean`, `clean-exports`, `map`, and any name ending with `-c`.
-#   - Built-in modes: `default`, `code` (no tests/docs; keeps `templates/`, `AGENTS.md`, `CLAUDE.md`),
-#                     `docs` (docs/markdown/text only), `test` / `tests` (tests only), `repomap`.
-#   - Inheritance:    `extends = base1, base2` inherits rules and `format` left-to-right (cycles rejected).
-#   - Output format:  `format = full | repomap | tiered` (`repomap` = imports + symbols; `tiered` = both).
-#   - Rule directives (inside a profile):
-#       HIDDEN <pat>    Omit path and byte size completely (highest priority, except `AGENTS.md`/`CLAUDE.md`).
-#       DETAILED <pat>  Omit content, keep path and byte size in Contents summary.
-#       INCLUDE <pat>   Force-include unlisted extensions, dot-dirs, or summary dirs (`.env*` stays blocked).
-#   - Glob syntax:    `*` matches within one segment; `**` / `**/ ` crosses directories; `?` single char;
-#                     `[abc]` / `[!abc]` char classes; trailing `/` matches dirs only; no `/` matches path or
-#                     basename; `!` prefix negates earlier rules in the same directive list (last match wins).
-#   - Auto-excluded:  `.git/`, `.env*` secrets (not `.env.example`/`.sample`/`.template`), lockfiles, binaries,
-#                     build/hidden dirs, `exports/`, `project_export.*`, and files > `--max-size` (2M).
-#   - CLI / Make:     `make export`, `make export-code`, `make export-<profile>`, `make export-<profile>-c` (copy).
+# reta-export-schema: v3
+# Run:    make export[-code|-docs|-test|-<name>][-c]  (-c copies output to clipboard)
+# Blocks: ##NEW <name> (-> export_<name>.md) | ##NEWTREE <name> (-> tree_<name>.md)
+# Rules:  ##INCLUDE [FLAGS] | ##DETAILED [FLAGS] | ##HIDDEN [FLAGS] | ##TREE <name>
+# Flags:  ALL CODE DOCS TESTS (combinable, default: ALL; priority: HIDDEN > DETAILED > INCLUDE)
+# Paths:  files/dirs/globs below rules; ##INCLUDE & ##NEWTREE force-include listed paths
+# Tree:   excluded exts summarize inline (e.g. 3 .png, 4 .svg, +6 · 1450 bytes)
 # ===========
 
-[default]
-HIDDEN .env
-HIDDEN .env.local
-HIDDEN .DS_Store
-HIDDEN Thumbs.db
-# DETAILED data/
-# DETAILED logs/
-# HIDDEN exports/
-# INCLUDE *.godot
+##HIDDEN
+.env
+.env.local
+.DS_Store
+Thumbs.db
+# exports/
 
-[docs]
-extends = docs
+##DETAILED
+# data/
+# logs/
 
-[test]
-extends = test
+# ##INCLUDE
+# *.godot
+
+# ##NEWTREE assets
+# assets/

@@ -36,22 +36,33 @@ var exportArtifactFiles = map[string]bool{
 }
 
 var ignoredVCSAndBuildDirs = map[string]bool{
-	".git":          true,
-	".hg":           true,
-	".svn":          true,
-	"__pycache__":   true,
-	"venv":          true,
-	".venv":         true,
-	"env":           true,
-	"node_modules":  true,
-	"dist":          true,
-	"build":         true,
-	"target":        true,
-	".next":         true,
-	".nuxt":         true,
-	".pytest_cache": true,
-	".mypy_cache":   true,
-	".ruff_cache":   true,
+	".git":           true,
+	".hg":            true,
+	".svn":           true,
+	"__pycache__":    true,
+	"__pypackages__": true,
+	"venv":           true,
+	".venv":          true,
+	"env":            true,
+	"ENV":            true,
+	"node_modules":   true,
+	".pnpm-store":    true,
+	".yarn":          true,
+	"dist":           true,
+	"build":          true,
+	"target":         true,
+	".next":          true,
+	".nuxt":          true,
+	".output":        true,
+	".angular":       true,
+	".vite":          true,
+	".dart_tool":     true,
+	".expo":          true,
+	".sass-cache":    true,
+	".terraform":     true,
+	".pytest_cache":  true,
+	".mypy_cache":    true,
+	".ruff_cache":    true,
 }
 
 var testDirs = map[string]bool{
@@ -113,11 +124,11 @@ var specialFileLanguageMap = map[string]string{
 }
 
 func isEnvTemplateFile(name string) bool {
-	return envTemplateFiles[name]
+	return envTemplateFiles[strings.ToLower(name)]
 }
 
 func isExportArtifactFile(name string) bool {
-	return exportArtifactFiles[name]
+	return exportArtifactFiles[strings.ToLower(name)]
 }
 
 func isIgnoredVCSOrBuildDir(name string) bool {
@@ -125,14 +136,34 @@ func isIgnoredVCSOrBuildDir(name string) bool {
 }
 
 func isEnvSecretFile(name string) bool {
-	if name == ".env" {
+	low := strings.ToLower(name)
+	if low == ".env" {
 		return true
 	}
-	return strings.HasPrefix(name, ".env.") && !isEnvTemplateFile(name)
+	return strings.HasPrefix(low, ".env.") && !isEnvTemplateFile(low)
 }
 
 func isOSJunkFile(name string) bool {
 	return osJunkFiles[name]
+}
+
+func isMinifiedAssetFile(name string) bool {
+	low := strings.ToLower(name)
+	return strings.HasSuffix(low, ".min.js") ||
+		strings.HasSuffix(low, ".min.mjs") ||
+		strings.HasSuffix(low, ".min.cjs") ||
+		strings.HasSuffix(low, ".min.css") ||
+		strings.HasSuffix(low, ".bundle.js") ||
+		strings.HasSuffix(low, ".chunk.js")
+}
+
+func isGeneratedExportArtifact(name string) bool {
+	if isExportArtifactFile(name) {
+		return true
+	}
+	low := strings.ToLower(name)
+	return strings.HasSuffix(low, ".md") &&
+		(strings.HasPrefix(low, "export_") || strings.HasPrefix(low, "tree_"))
 }
 
 func isBinaryBytes(rawBytes []byte) bool {

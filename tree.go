@@ -115,14 +115,7 @@ func isBinaryFileHead(path string) bool {
 	return isBinaryBytes(buf[:n])
 }
 
-func hasNonDirTargetGlob(targets []compiledDSLRule) bool {
-	for _, rule := range targets {
-		if !rule.negated && !rule.dirOnly && (!rule.hasSlash || strings.Contains(rule.pattern, "**")) {
-			return true
-		}
-	}
-	return false
-}
+
 
 func isExcludedByTargets(relPosix string, isDir bool, targets []compiledDSLRule) bool {
 	relClean := strings.TrimRight(relPosix, "/")
@@ -214,6 +207,9 @@ func hasTreeForceIncludeDescendant(root, dirAbs string, prof ResolvedProfile, sk
 				if name == ".git" {
 					continue
 				}
+				if isExportsDirName(name) && !(matchesDSLPatterns(relPosix, true, prof.Include) || hasDSLIncludeSubpath(relPosix, prof.Include)) {
+					continue
+				}
 				if hid, checkKids := matchesDSLDirDecision(relPosix, prof.Hidden); hid && !checkKids {
 					continue
 				}
@@ -251,7 +247,7 @@ func buildTreeDirNode(root, curDir, relDir string, prof ResolvedProfile, skipAbs
 	}
 
 	hasTargets := len(prof.TreeTargets) > 0
-	allowAnyDirGlob := hasTargets && hasNonDirTargetGlob(prof.TreeTargets)
+	allowAnyDirGlob := hasTargets && hasUnscopedFileGlob(prof.TreeTargets)
 	skipBase := filepath.Base(skipAbs)
 
 	node := &treeDirNode{

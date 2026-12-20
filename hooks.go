@@ -79,8 +79,8 @@ Thumbs.db
 # reta-export-schema: v3
 # Run:    make export[-code|-docs|-test|-<name>][-c]  (-c copies output to clipboard)
 # Blocks: ##NEW <name> (-> export_<name>.md) | ##NEWTREE <name> (-> tree_<name>.md)
-# Rules:  ##INCLUDE [FLAGS] | ##DETAILED [FLAGS] | ##HIDDEN [FLAGS] | ##TREE <name>
-# Flags:  ALL CODE DOCS TESTS (combinable, default: ALL; priority: HIDDEN > DETAILED > INCLUDE)
+# Rules:  ##ONLY [FLAGS] | ##INCLUDE [FLAGS] | ##DETAILED [FLAGS] | ##HIDDEN [FLAGS] | ##TREE <name>
+# Flags:  ALL CODE DOCS TESTS (combinable, default: ALL; priority: HIDDEN > DETAILED > ONLY/INCLUDE)
 # Paths:  files/dirs/globs below rules; ##INCLUDE & ##NEWTREE force-include listed paths
 # Tree:   excluded exts summarize inline (e.g. 3 .png, 4 .svg, +6 · 1450 bytes)
 # ===========
@@ -120,6 +120,7 @@ var (
 		"--format",
 		"--include",
 		"--max-size",
+		"--max-total-size",
 		"--stdout",
 		"--warn-mb",
 	}
@@ -234,14 +235,19 @@ func LatestExportPath(root, exportDir string) string {
 	if err != nil {
 		return defaultOut
 	}
+	isRootDir := strings.TrimSpace(exportDir) == "."
 	var bestPath string
 	var bestMod int64
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
+		name := entry.Name()
+		ext := strings.ToLower(filepath.Ext(name))
 		if ext != ".md" && ext != ".txt" {
+			continue
+		}
+		if isRootDir && !isExportArtifactFile(name) && !(ext == ".md" && (strings.HasPrefix(name, "export_") || strings.HasPrefix(name, "tree_"))) {
 			continue
 		}
 		info, err := entry.Info()
@@ -305,6 +311,7 @@ func hasV3DSLDirective(line string) bool {
 	for _, kw := range []string{
 		newProfileDirective,
 		newTreeDirective,
+		onlyRuleDirective,
 		includeRuleDirective,
 		detailedRuleDirective,
 		hiddenRuleDirective,

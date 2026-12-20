@@ -15,6 +15,7 @@ const (
 
 	newProfileDirective   = "##NEW"
 	newTreeDirective      = "##NEWTREE"
+	onlyRuleDirective     = "##ONLY"
 	includeRuleDirective  = "##INCLUDE"
 	detailedRuleDirective = "##DETAILED"
 	hiddenRuleDirective   = "##HIDDEN"
@@ -43,6 +44,7 @@ const (
 	blockKindLegacy  = "legacy"
 
 	ruleSectionNone     = ""
+	ruleSectionOnly     = "only"
 	ruleSectionInclude  = "include"
 	ruleSectionDetailed = "detailed"
 	ruleSectionHidden   = "hidden"
@@ -100,11 +102,12 @@ func (i DSLIssue) String() string {
 
 // DSLRule represents a visibility rule inside a .retaexport profile.
 type DSLRule struct {
-	Raw     string
-	Pattern string
-	Negated bool
-	Flags   []string
-	Line    int
+	Raw      string
+	Pattern  string
+	Negated  bool
+	Anchored bool
+	Flags    []string
+	Line     int
 }
 
 // TreeRef links a ##TREE <name> embed directive inside a block.
@@ -125,6 +128,7 @@ type RetaExportProfile struct {
 	Description string
 	Trees       []TreeRef
 	TreeTargets []DSLRule
+	Only        []DSLRule
 	Include     []DSLRule
 	Detailed    []DSLRule
 	Hidden      []DSLRule
@@ -153,6 +157,7 @@ type ResolvedProfile struct {
 	PresetMode      string
 	Trees           []TreeRef
 	TreeTargets     []compiledDSLRule
+	Only            []compiledDSLRule
 	Include         []compiledDSLRule
 	Detailed        []compiledDSLRule
 	Hidden          []compiledDSLRule
@@ -309,7 +314,7 @@ func compileDSLRules(rules []DSLRule) ([]compiledDSLRule, []DSLIssue) {
 			compiled = append(compiled, compiledDSLRule{
 				dirOnly:  true,
 				base:     base,
-				hasSlash: strings.Contains(base, "/"),
+				hasSlash: r.Anchored || strings.Contains(base, "/"),
 				negated:  r.Negated,
 				pattern:  r.Pattern,
 				re:       re,
@@ -326,13 +331,22 @@ func compileDSLRules(rules []DSLRule) ([]compiledDSLRule, []DSLIssue) {
 			continue
 		}
 		compiled = append(compiled, compiledDSLRule{
-			hasSlash: strings.Contains(r.Pattern, "/"),
+			hasSlash: r.Anchored || strings.Contains(r.Pattern, "/"),
 			negated:  r.Negated,
 			pattern:  r.Pattern,
 			re:       re,
 		})
 	}
 	return compiled, issues
+}
+
+func hasUnscopedFileGlob(rules []compiledDSLRule) bool {
+	for _, rule := range rules {
+		if !rule.negated && !rule.dirOnly && (!rule.hasSlash || strings.Contains(rule.pattern, "**")) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchDirPath(dirPath string, rule compiledDSLRule) bool {
@@ -532,7 +546,12 @@ func parseDirectiveAssignment(line string) (key, val string, ok bool) {
 	if before == "" || strings.ContainsAny(before, " \t") {
 		return "", "", false
 	}
-	return strings.ToLower(before), strings.TrimSpace(line[eqIdx+1:]), true
+	key = strings.ToLower(before)
+	rawVal := strings.TrimSpace(line[eqIdx+1:])
+	if key != "description" {
+		rawVal = stripInlinePathComment(rawVal)
+	}
+	return key, rawVal, true
 }
 
 func parseDSLRuleToken(rawArg string, flags []string, lineNum int) (DSLRule, *DSLIssue) {
@@ -548,6 +567,7 @@ func parseDSLRuleToken(rawArg string, flags []string, lineNum int) (DSLRule, *DS
 	if negated {
 		trimmed = strings.TrimSpace(trimmed[1:])
 	}
+	anchored := strings.HasPrefix(trimmed, "/")
 	trimmed = strings.TrimLeft(trimmed, "/")
 	if trimmed == "" {
 		return DSLRule{}, &DSLIssue{
@@ -564,11 +584,12 @@ func parseDSLRuleToken(rawArg string, flags []string, lineNum int) (DSLRule, *DS
 		}
 	}
 	return DSLRule{
-		Raw:     rawArg,
-		Pattern: trimmed,
-		Negated: negated,
-		Flags:   flags,
-		Line:    lineNum,
+		Raw:      rawArg,
+		Pattern:  trimmed,
+		Negated:  negated,
+		Anchored: anchored,
+		Flags:    flags,
+		Line:     lineNum,
 	}, nil
 }
 
@@ -725,6 +746,19 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 			continue
 		}
 
+		if rest, ok := matchHashDirective(line, onlyRuleDirective); ok {
+			if current == nil {
+				current = ensureDefaultBlock(cfg, lineNum)
+			}
+			flags, flagErr := parseRuleFlags(rest, lineNum)
+			if flagErr != nil {
+				issues = append(issues, *flagErr)
+				continue
+			}
+			activeRule = ruleSectionOnly
+			activeFlags = flags
+			continue
+		}
 		if rest, ok := matchHashDirective(line, includeRuleDirective); ok {
 			if current == nil {
 				current = ensureDefaultBlock(cfg, lineNum)
@@ -842,6 +876,8 @@ func ParseRetaExport(raw string) (*RetaExportConfig, []DSLIssue) {
 			switch activeRule {
 			case ruleSectionTreeRoot:
 				current.TreeTargets = append(current.TreeTargets, rule)
+			case ruleSectionOnly:
+				current.Only = append(current.Only, rule)
 			case ruleSectionInclude:
 				current.Include = append(current.Include, rule)
 			case ruleSectionDetailed:
@@ -1027,9 +1063,10 @@ func ResolveProfileForMode(cfg *RetaExportConfig, profileName, activeMode string
 		return ResolvedProfile{}, resolver.issues
 	}
 
-	var incRules, detRules, hidRules, treeTargetRules []DSLRule
+	var onlyRules, incRules, detRules, hidRules, treeTargetRules []DSLRule
 	var trees []TreeRef
 	var incPatterns []string
+	var targetProf *RetaExportProfile
 	resolvedFormat := ""
 	presetMode := ""
 	resolvedKind := blockKindDefault
@@ -1037,6 +1074,7 @@ func ResolveProfileForMode(cfg *RetaExportConfig, profileName, activeMode string
 	for _, prof := range resolver.chain {
 		if prof.Name == target {
 			resolvedKind = prof.Kind
+			targetProf = prof
 		}
 		if prof.Format != "" {
 			resolvedFormat = prof.Format
@@ -1067,6 +1105,11 @@ func ResolveProfileForMode(cfg *RetaExportConfig, profileName, activeMode string
 			}
 		}
 		treeTargetRules = append(treeTargetRules, prof.TreeTargets...)
+		for _, rule := range prof.Only {
+			if ruleMatchesMode(rule.Flags, modeFlag) {
+				onlyRules = append(onlyRules, rule)
+			}
+		}
 		for _, rule := range prof.Include {
 			if ruleMatchesMode(rule.Flags, modeFlag) {
 				incRules = append(incRules, rule)
@@ -1091,14 +1134,23 @@ func ResolveProfileForMode(cfg *RetaExportConfig, profileName, activeMode string
 		resolvedFormat = formatFull
 	}
 	compTargets, targetIssues := compileDSLRules(treeTargetRules)
+	compOnly, onlyIssues := compileDSLRules(onlyRules)
 	compInc, incIssues := compileDSLRules(incRules)
 	compDet, detIssues := compileDSLRules(detRules)
 	compHid, hidIssues := compileDSLRules(hidRules)
 
 	issues := append(resolver.issues, targetIssues...)
+	issues = append(issues, onlyIssues...)
 	issues = append(issues, incIssues...)
 	issues = append(issues, detIssues...)
 	issues = append(issues, hidIssues...)
+	if targetProf != nil && targetProf.Kind == blockKindNew && len(targetProf.Include) > 0 && len(targetProf.Only) == 0 && len(targetProf.Hidden) == 0 && len(targetProf.Detailed) == 0 && len(targetProf.Extends) == 0 {
+		issues = append(issues, DSLIssue{
+			Line:     targetProf.DefinedLine,
+			Severity: severityWarn,
+			Message:  fmt.Sprintf("profile [%s] uses ##INCLUDE without ##ONLY or ##HIDDEN; ##INCLUDE adds to the full project scan (use ##ONLY for an allowlist-only export)", targetProf.Name),
+		})
+	}
 
 	for _, tr := range trees {
 		if cfg == nil {
@@ -1126,6 +1178,7 @@ func ResolveProfileForMode(cfg *RetaExportConfig, profileName, activeMode string
 		PresetMode:      presetMode,
 		Trees:           trees,
 		TreeTargets:     compTargets,
+		Only:            compOnly,
 		Include:         compInc,
 		Detailed:        compDet,
 		Hidden:          compHid,
@@ -1155,7 +1208,7 @@ func resolveRulesForRoot(root string, rules []compiledDSLRule) []compiledDSLRule
 		out[i] = compiledDSLRule{
 			dirOnly:  true,
 			base:     base,
-			hasSlash: strings.Contains(base, "/"),
+			hasSlash: rule.hasSlash || strings.Contains(base, "/"),
 			negated:  rule.negated,
 			pattern:  base + "/",
 		}
@@ -1168,6 +1221,7 @@ func resolveRulesForRoot(root string, rules []compiledDSLRule) []compiledDSLRule
 
 func resolveProfileForRoot(root string, prof ResolvedProfile) ResolvedProfile {
 	prof.TreeTargets = resolveRulesForRoot(root, prof.TreeTargets)
+	prof.Only = resolveRulesForRoot(root, prof.Only)
 	prof.Include = resolveRulesForRoot(root, prof.Include)
 	prof.Detailed = resolveRulesForRoot(root, prof.Detailed)
 	prof.Hidden = resolveRulesForRoot(root, prof.Hidden)

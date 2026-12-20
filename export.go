@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	defaultMaxFileSize = "2M"
-	defaultWarnMB      = "0.8"
+	defaultMaxFileSize  = "2M"
+	defaultMaxTotalSize = "20M"
+	defaultWarnMB       = "0.8"
 	// DetailedHeading marks detailed .exportignore section.
 	DetailedHeading = "# DETAILED (omitted from content, listed with byte size)"
 	// HiddenHeading marks hidden .exportignore section.
@@ -146,9 +147,9 @@ var includeNames = map[string]bool{
 }
 
 var excludeNames = map[string]bool{
-	"package-lock.json": true, "yarn.lock": true, "pnpm-lock.yaml": true, "bun.lockb": true,
+	"package-lock.json": true, "npm-shrinkwrap.json": true, "yarn.lock": true, "pnpm-lock.yaml": true, "bun.lockb": true,
 	"poetry.lock": true, "Pipfile.lock": true, "uv.lock": true, "Cargo.lock": true,
-	"composer.lock": true, "Gemfile.lock": true, "go.sum": true,
+	"composer.lock": true, "Gemfile.lock": true, "go.sum": true, "go.work.sum": true,
 }
 
 var hiddenDirs = map[string]bool{
@@ -165,6 +166,7 @@ var summaryDirs = map[string]bool{
 	"weights": true, "assets": true, "media": true, "backups": true, "exports": true,
 	"reports": true, "logs": true, "notebooks": true, "mlruns": true, "mlartifacts": true,
 	"faster-whisper-tiny": true, "piper-data": true, "tmp": true, "temp": true,
+	"storage": true, "uploads": true, "staticfiles": true, "dumps": true,
 }
 
 var excludeExt = map[string]bool{
@@ -290,7 +292,8 @@ func printHelp(w io.Writer) {
 	fmt.Fprintln(w, "  -d, --dir DIR         Output directory (default: exports)")
 	fmt.Fprintln(w, "  -o, --output FILE     Explicit output markdown path")
 	fmt.Fprintln(w, "      --stdout          Write rendered export payload only to stdout")
-	fmt.Fprintln(w, "      --max-size SIZE   Max file size to include (default: 2M)")
+	fmt.Fprintln(w, "      --max-size SIZE       Max file size to include (default: 2M)")
+	fmt.Fprintln(w, "      --max-total-size SIZE Max total exported payload size (default: 20M, 0 disables)")
 	fmt.Fprintln(w, "      --include GLOB    Glob pattern to filter files (repeatable)")
 	fmt.Fprintln(w, "  -p, --profile NAME    Profile, ##NEW/##NEWTREE block, or preset (default, code, docs, test, repomap)")
 	fmt.Fprintln(w, "      --format FMT      Output format: full, repomap, or tiered (default: full)")
@@ -352,7 +355,7 @@ func parseSize(s string) (int64, error) {
 			return 0, fmt.Errorf("invalid non-negative size %q", s)
 		}
 		scaled := v * m
-		if math.IsInf(scaled, 0) || scaled > float64(math.MaxInt64) {
+		if math.IsInf(scaled, 0) || scaled >= float64(math.MaxInt64) {
 			return 0, fmt.Errorf("size %q overflows max int64", s)
 		}
 		return int64(scaled), nil
@@ -415,21 +418,26 @@ type compiledIgnorePattern struct {
 func compileIgnorePatterns(patterns []string) []compiledIgnorePattern {
 	compiled := make([]compiledIgnorePattern, 0, len(patterns))
 	for _, pat := range patterns {
-		if strings.HasSuffix(pat, "/") {
-			base := strings.TrimRight(pat, "/")
+		anchored := strings.HasPrefix(pat, "/")
+		cleanPat := strings.TrimLeft(pat, "/")
+		if cleanPat == "" {
+			continue
+		}
+		if strings.HasSuffix(cleanPat, "/") {
+			base := strings.TrimRight(cleanPat, "/")
 			compiled = append(compiled, compiledIgnorePattern{
 				dirOnly:  true,
 				base:     base,
-				hasSlash: strings.Contains(base, "/"),
+				hasSlash: anchored || strings.Contains(base, "/"),
 			})
 			continue
 		}
-		re, err := compileGlob(pat)
+		re, err := compileGlob(cleanPat)
 		if err != nil {
 			continue
 		}
 		compiled = append(compiled, compiledIgnorePattern{
-			hasSlash: strings.Contains(pat, "/"),
+			hasSlash: anchored || strings.Contains(cleanPat, "/"),
 			re:       re,
 		})
 	}
@@ -483,8 +491,7 @@ func parseExportIgnore(raw string) ExportIgnoreRules {
 		if strings.HasPrefix(line, "#") {
 			continue
 		}
-		line = strings.TrimLeft(line, "/")
-		if line == "" {
+		if strings.TrimLeft(line, "/") == "" {
 			continue
 		}
 		switch section {
@@ -592,6 +599,7 @@ func isExcludedFile(path string) bool {
 	return isEnvSecretFile(name) ||
 		isExportArtifactFile(name) ||
 		isOSJunkFile(name) ||
+		isMinifiedAssetFile(name) ||
 		excludeNames[name] ||
 		excludeExt[ext]
 }
@@ -800,6 +808,31 @@ func (c scanConfig) isForceIncludeFile(relPosix string, legacy []compiledIgnoreP
 	return matchesForceIncludeFile(relPosix, legacy)
 }
 
+func (c scanConfig) hasOnlyRules() bool {
+	return c.hasDSL && len(c.profile.Only) > 0
+}
+
+func (c scanConfig) isOnlyDirAllowed(relPosix string, hasUnscopedOnly bool) bool {
+	if !c.hasOnlyRules() {
+		return true
+	}
+	if matchesDSLPatterns(relPosix, true, c.profile.Only) || hasDSLIncludeSubpath(relPosix, c.profile.Only) {
+		return true
+	}
+	if hasUnscopedOnly {
+		matched, checkKids := matchesDSLDirDecision(relPosix, c.profile.Only)
+		return !matched || checkKids
+	}
+	return false
+}
+
+func (c scanConfig) isOnlyFileMatched(relPosix string) bool {
+	if !c.hasOnlyRules() {
+		return true
+	}
+	return matchesDSLForceIncludeFile(relPosix, c.profile.Only)
+}
+
 func (c scanConfig) hasIncludeRules() bool {
 	if c.hasDSL {
 		return len(c.profile.Include) > 0
@@ -833,6 +866,9 @@ func (c scanConfig) hasForceIncludeDescendant(dirAbs string, hiddenRules, detail
 			relPosix := filepath.ToSlash(rel)
 			if entry.IsDir() {
 				if name == ".git" {
+					continue
+				}
+				if isExportsDirName(name) && !c.isForceIncludeDir(relPosix, forceIncludeRules) {
 					continue
 				}
 				if c.codeOnly && isCodeExcluded(relPosix, true) {
@@ -880,6 +916,9 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 	forceIncludeRules := compileIgnorePatterns(cfg.exportignore.Include)
 	includeRules := compileIncludeGlobs(cfg.include)
 	skipBase := filepath.Base(cfg.skipAbs)
+	skipDirAbs := resolveAbs(filepath.Dir(cfg.skipAbs))
+	hasOnly := cfg.hasOnlyRules()
+	hasUnscopedOnly := hasOnly && hasUnscopedFileGlob(cfg.profile.Only)
 
 	stack := []string{cfg.root}
 	for len(stack) > 0 {
@@ -911,12 +950,16 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 				if hid, checkKids := cfg.isHiddenDirDecision(relPosix, hiddenRules); hid && !checkKids {
 					continue
 				}
+				if hasOnly && !cfg.isOnlyDirAllowed(relPosix, hasUnscopedOnly) && !cfg.isForceIncludeDir(relPosix, forceIncludeRules) {
+					continue
+				}
 				// Priority: HIDDEN > DETAILED > INCLUDE.
 				if det, checkKids := cfg.isDetailedDirDecision(relPosix, detailedRules); det && !checkKids {
 					summaries = append(summaries, sizedPath{Path: full, Size: dirTotalSize(full)})
 					continue
 				}
-				if !cfg.isForceIncludeDir(relPosix, forceIncludeRules) && name != ".github" {
+				onlyTargetsSubdir := hasOnly && (matchesDSLPatterns(relPosix, true, cfg.profile.Only) || hasDSLIncludeSubpath(relPosix, cfg.profile.Only))
+				if !cfg.isForceIncludeDir(relPosix, forceIncludeRules) && !onlyTargetsSubdir && name != ".github" {
 					if summaryDirs[name] {
 						if !cfg.hasForceIncludeDescendant(full, hiddenRules, detailedRules, forceIncludeRules, includeRules) {
 							summaries = append(summaries, sizedPath{Path: full, Size: dirTotalSize(full)})
@@ -931,6 +974,9 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 			}
 
 			if !entry.Type().IsRegular() || (equalFoldOS(name, skipBase) && equalFoldOS(resolveAbs(full), cfg.skipAbs)) {
+				continue
+			}
+			if isGeneratedExportArtifact(name) && equalFoldOS(resolveAbs(filepath.Dir(full)), skipDirAbs) {
 				continue
 			}
 			isMandatoryAgentDoc := name == "AGENTS.md" || name == "CLAUDE.md"
@@ -951,6 +997,9 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 				if matchesCompiledInclude(relPosix, includeRules) {
 					files = append(files, full)
 				}
+				continue
+			}
+			if hasOnly && !cfg.isOnlyFileMatched(relPosix) {
 				continue
 			}
 			if cfg.presetMode == presetDocs && !isDocFilename(relPosix, name) {
@@ -1039,8 +1088,10 @@ func isDangerousPath(p string, homeFn func() (string, error)) bool {
 		dangerous["/Users"] = true
 		dangerous["/System"] = true
 		dangerous["/Applications"] = true
+		dangerous["/private/etc"] = true
+		dangerous["/private/var"] = true
 	}
-	return dangerous[clean]
+	return dangerous[clean] || dangerous[resolved]
 }
 
 func dirFileStats(root string) (int, int64) {
@@ -1466,10 +1517,17 @@ func readFileCapped(path string, maxSize int64) (raw []byte, size int64, isOvers
 		return nil, 0, false, err
 	}
 	size = info.Size()
+	if size < 0 {
+		return nil, 0, false, fmt.Errorf("invalid negative file size %d for %s", size, path)
+	}
 	if size > maxSize {
 		return nil, size, true, nil
 	}
-	buf := make([]byte, size+1)
+	allocSize := size
+	if allocSize < math.MaxInt64 {
+		allocSize++
+	}
+	buf := make([]byte, allocSize)
 	total := 0
 	for total < len(buf) {
 		n, readErr := f.Read(buf[total:])
@@ -1495,9 +1553,32 @@ func readFileCapped(path string, maxSize int64) (raw []byte, size int64, isOvers
 	return buf[:total], int64(total), false, nil
 }
 
-func collectValidFiles(out io.Writer, root string, files []string, maxSize int64) ([]validFile, []sizedPath) {
+func formatLargestFilesHint(root string, valid []validFile, extra sizedPath) string {
+	candidates := make([]sizedPath, 0, len(valid)+1)
+	for _, vf := range valid {
+		candidates = append(candidates, sizedPath{Path: vf.Path, Size: int64(len(vf.Content))})
+	}
+	if extra.Path != "" {
+		candidates = append(candidates, extra)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Size > candidates[j].Size
+	})
+	limit := 5
+	if len(candidates) < limit {
+		limit = len(candidates)
+	}
+	parts := make([]string, 0, limit)
+	for _, c := range candidates[:limit] {
+		parts = append(parts, fmt.Sprintf("%s (%s)", relativeSlashPath(root, c.Path), humanSize(float64(c.Size))))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func collectValidFiles(out io.Writer, root string, files []string, maxSize, maxTotalSize int64) ([]validFile, []sizedPath, error) {
 	valid := make([]validFile, 0, len(files))
 	var oversized []sizedPath
+	var totalBytes int64
 	for _, f := range files {
 		raw, size, isOversized, err := readFileCapped(f, maxSize)
 		if err != nil {
@@ -1518,9 +1599,17 @@ func collectValidFiles(out io.Writer, root string, files []string, maxSize int64
 		if !utf8.Valid(raw) {
 			content = []byte(decodeText(raw))
 		}
+		contentLen := int64(len(content))
+		if maxTotalSize > 0 && totalBytes+contentLen > maxTotalSize {
+			top := formatLargestFilesHint(root, valid, sizedPath{Path: f, Size: contentLen})
+			return nil, nil, exitErrKind(ExitFailure, ErrKindSafety,
+				"export payload exceeds --max-total-size (%s); largest files: %s. Use ##ONLY / ##HIDDEN / ##DETAILED in .retaexport or raise --max-total-size",
+				humanSize(float64(maxTotalSize)), top)
+		}
+		totalBytes += contentLen
 		valid = append(valid, validFile{Path: f, Content: content})
 	}
-	return valid, oversized
+	return valid, oversized, nil
 }
 
 func writeEmbeddedTrees(out *bytes.Buffer, trees []embeddedTree) {
@@ -1533,6 +1622,25 @@ func writeEmbeddedTrees(out *bytes.Buffer, trees []embeddedTree) {
 		}
 		out.WriteString("```\n\n---\n\n")
 	}
+}
+
+func maxBacktickFence(content []byte) string {
+	maxRun := 0
+	cur := 0
+	for _, ch := range content {
+		if ch == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	if maxRun < 3 {
+		return "```"
+	}
+	return strings.Repeat("`", maxRun+1)
 }
 
 func renderExportMarkdown(in exportRenderInput) ([]byte, int64) {
@@ -1571,10 +1679,7 @@ func renderExportMarkdown(in exportRenderInput) ([]byte, int64) {
 		if len(bytes.TrimSpace(vf.Content)) == 0 {
 			out.WriteString("_(empty file)_\n\n")
 		}
-		fence := "```"
-		for bytes.Contains(vf.Content, unsafe.Slice(unsafe.StringData(fence), len(fence))) {
-			fence += "`"
-		}
+		fence := maxBacktickFence(vf.Content)
 		fmt.Fprintf(&out, "%s%s\n", fence, langFor(vf.Path))
 		out.Write(vf.Content)
 		if len(vf.Content) == 0 || vf.Content[len(vf.Content)-1] != '\n' {
@@ -1742,6 +1847,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 	profileArg := ""
 	formatArg := ""
 	maxSizeStr := defaultMaxFileSize
+	maxTotalSizeStr := defaultMaxTotalSize
 	var includeArgs []string
 	warnMBStr := defaultWarnMB
 
@@ -1757,6 +1863,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 	parser.String(&profileArg, "profile", "p")
 	parser.String(&formatArg, "format", "")
 	parser.String(&maxSizeStr, "max-size", "")
+	parser.String(&maxTotalSizeStr, "max-total-size", "")
 	parser.StringSlice(&includeArgs, "include", "")
 	parser.String(&warnMBStr, "warn-mb", "")
 
@@ -1785,6 +1892,10 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 	maxSize, err := parseSize(maxSizeStr)
 	if err != nil {
 		return ExecuteResult{}, exitErrKind(ExitUsage, ErrKindUsage, "invalid --max-size '%s': %v", maxSizeStr, err)
+	}
+	maxTotalSize, err := parseSize(maxTotalSizeStr)
+	if err != nil {
+		return ExecuteResult{}, exitErrKind(ExitUsage, ErrKindUsage, "invalid --max-total-size '%s': %v", maxTotalSizeStr, err)
 	}
 
 	if isDangerousPath(root, deps.HomeDir) {
@@ -1845,7 +1956,10 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 			targetProfile = presetDefault
 		}
 	}
-	activeMode := activeModeForPreset("", targetProfile, isCodeOnly)
+	explicitMode := ""
+	if isCodeOnly {
+		explicitMode = flagCode
+	}
 
 	var resolved ResolvedProfile
 	var exportignore ExportIgnoreRules
@@ -1858,19 +1972,19 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 			lookupProfile = presetDefault
 		}
 		var resolveIssues []DSLIssue
-		resolved, resolveIssues = ResolveProfileForMode(dslCfg, lookupProfile, activeMode)
+		resolved, resolveIssues = ResolveProfileForMode(dslCfg, lookupProfile, explicitMode)
 		if errs := filterDSLErrors(resolveIssues); len(errs) > 0 {
 			return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindConfig, "profile [%s] error: %s", lookupProfile, formatDSLIssues(errs))
 		}
 		resolved = resolveProfileForRoot(root, resolved)
 		activePresetMode = resolved.PresetMode
-		if activePresetMode == presetCode || activeMode == flagCode {
+		if activePresetMode == presetCode || explicitMode == flagCode {
 			activeCodeOnly = true
 		}
 	} else {
 		if targetProfile != presetDefault {
 			var resolveIssues []DSLIssue
-			resolved, resolveIssues = ResolveProfileForMode(nil, targetProfile, activeMode)
+			resolved, resolveIssues = ResolveProfileForMode(nil, targetProfile, explicitMode)
 			if errs := filterDSLErrors(resolveIssues); len(errs) > 0 {
 				return ExecuteResult{}, exitErrKind(ExitFailure, ErrKindConfig, "profile [%s] error: %s", targetProfile, formatDSLIssues(errs))
 			}
@@ -1884,6 +1998,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 			return ExecuteResult{}, wrapErrKind(ExitFailure, ErrKindConfig, err, "loading .exportignore from %s", root)
 		}
 	}
+	effectiveMode := activeModeForPreset(activePresetMode, targetProfile, activeCodeOnly)
 
 	output := resolveOutputFromDirWithFile(root, dirArg, defaultFilenameForProfile(resolved), deps.HomeDir)
 	if outputArg != "" {
@@ -1952,7 +2067,7 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 		}, nil
 	}
 
-	embeddedTrees, treeErr := resolveEmbeddedTrees(dslCfg, resolved.Trees, activeMode, root, output)
+	embeddedTrees, treeErr := resolveEmbeddedTrees(dslCfg, resolved.Trees, effectiveMode, root, output)
 	if treeErr != nil {
 		return ExecuteResult{}, treeErr
 	}
@@ -1972,7 +2087,10 @@ func runExportWithCommand(cmdName string, args []string, deps Deps) (ExecuteResu
 	}
 
 	fmt.Fprintf(deps.Stderr, "Found %d files (%d skipped, %d dirs summarized). Writing...\n\n", len(files), len(skipped), len(summaries))
-	valid, oversized := collectValidFiles(deps.Stderr, root, files, maxSize)
+	valid, oversized, collectErr := collectValidFiles(deps.Stderr, root, files, maxSize, maxTotalSize)
+	if collectErr != nil {
+		return ExecuteResult{}, collectErr
+	}
 	if len(oversized) > 0 {
 		skipped = append(skipped, oversized...)
 		sort.Slice(skipped, func(i, j int) bool {
