@@ -126,7 +126,7 @@ var includeExt = map[string]bool{
 	".service": true, ".socket": true, ".timer": true, ".target": true, ".mount": true,
 	".nginx": true, ".apache": true, ".htaccess": true,
 	".nvmrc": true, ".python-version": true, ".ruby-version": true, ".node-version": true,
-	".tool-versions": true, ".terraform-version": true,
+	".tool-versions": true, ".terraform-version": true, ".retaexport": true,
 }
 
 var includeNames = map[string]bool{
@@ -568,6 +568,10 @@ func isTemplatesPath(relPosix string) bool {
 	return clean == "templates" || strings.HasPrefix(clean, "templates/")
 }
 
+func isMandatoryRetaExportFile(name string) bool {
+	return equalFoldOS(name, RetaExportFileName)
+}
+
 func isCodeExcluded(relPosix string, isDir bool) bool {
 	if isTemplatesPath(relPosix) {
 		return false
@@ -577,7 +581,7 @@ func isCodeExcluded(relPosix string, isDir bool) bool {
 	if isDir {
 		return isTestDir(low) || codeExcludedDirs[low]
 	}
-	if base == "AGENTS.md" || base == "CLAUDE.md" {
+	if base == "AGENTS.md" || base == "CLAUDE.md" || isMandatoryRetaExportFile(base) {
 		return false
 	}
 	if strings.HasPrefix(low, "readme") ||
@@ -605,7 +609,7 @@ func isExcludedFile(path string) bool {
 }
 
 func shouldIncludeNonExcludedFile(path, name string) bool {
-	if name == "AGENTS.md" || name == "CLAUDE.md" {
+	if name == "AGENTS.md" || name == "CLAUDE.md" || isMandatoryRetaExportFile(name) {
 		return true
 	}
 	if isEnvTemplateFile(name) || includeNames[name] {
@@ -892,7 +896,8 @@ func (c scanConfig) hasForceIncludeDescendant(dirAbs string, hiddenRules, detail
 				continue
 			}
 			isMandatoryAgentDoc := name == "AGENTS.md" || name == "CLAUDE.md"
-			if !isMandatoryAgentDoc && c.codeOnly && isCodeExcluded(relPosix, false) {
+			isRetaExport := isMandatoryRetaExportFile(name)
+			if !isMandatoryAgentDoc && !isRetaExport && c.codeOnly && isCodeExcluded(relPosix, false) {
 				continue
 			}
 			if c.isHiddenMatch(relPosix, false, hiddenRules) || c.isDetailedMatch(relPosix, false, detailedRules) {
@@ -980,7 +985,8 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 				continue
 			}
 			isMandatoryAgentDoc := name == "AGENTS.md" || name == "CLAUDE.md"
-			if !isMandatoryAgentDoc && cfg.codeOnly && isCodeExcluded(relPosix, false) {
+			isRetaExport := isMandatoryRetaExportFile(name)
+			if !isMandatoryAgentDoc && !isRetaExport && cfg.codeOnly && isCodeExcluded(relPosix, false) {
 				continue
 			}
 			if cfg.isHiddenMatch(relPosix, false, hiddenRules) {
@@ -991,6 +997,11 @@ func scanProject(cfg scanConfig) ([]string, []sizedPath, []sizedPath) {
 				if info, err := entry.Info(); err == nil {
 					skipped = append(skipped, sizedPath{Path: full, Size: info.Size()})
 				}
+				continue
+			}
+			// Always include .retaexport across code, docs, test, ##ONLY, --include, and default exclusions.
+			if isRetaExport {
+				files = append(files, full)
 				continue
 			}
 			if isForceIncludedFileAllowed(name) && cfg.isForceIncludeFile(relPosix, forceIncludeRules) {
